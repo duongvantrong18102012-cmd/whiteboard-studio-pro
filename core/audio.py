@@ -124,3 +124,31 @@ def has_audio_stream(path: str) -> bool:
         return "Audio:" in res.stderr.decode("utf-8", errors="ignore")
     except Exception:
         return False
+
+
+def extract_waveform_peaks(path: str, num_bins: int = 240):
+    """Đọc biên độ sóng âm thanh (0..1) bằng FFmpeg để vẽ waveform trên Timeline."""
+    import numpy as np
+    exe = get_ffmpeg_exe()
+    if not exe or not path or not os.path.exists(path):
+        return None
+    try:
+        res = run_hidden(
+            [exe, "-hide_banner", "-loglevel", "error", "-i", path,
+             "-vn", "-ac", "1", "-ar", "4000", "-f", "s16le", "pipe:1"],
+            timeout=25,
+        )
+        if res.returncode != 0 or not res.stdout:
+            return None
+        samples = np.frombuffer(res.stdout, dtype=np.int16).astype(np.float32)
+        if samples.size < 16:
+            return None
+        bins = max(16, min(num_bins, samples.size))
+        trimmed = samples[: (samples.size // bins) * bins].reshape(bins, -1)
+        peaks = np.max(np.abs(trimmed), axis=1)
+        mx = float(peaks.max())
+        if mx > 1e-3:
+            peaks = peaks / mx
+        return np.clip(peaks, 0.04, 1.0)
+    except Exception:
+        return None

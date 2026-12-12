@@ -195,9 +195,17 @@ class TestWhiteboardSuite(unittest.TestCase):
         self.assertEqual(len(win.keyframes), 1)
         self.assertEqual(len(win.texts), 1)
 
+        # Kiểm tra Dark / Light mode
+        self.assertEqual(win.theme, "dark")
+        win._toggle_theme()
+        self.assertEqual(win.theme, "light")
+        win._toggle_theme()
+        self.assertEqual(win.theme, "dark")
+
+        # Kiểm tra đa ngôn ngữ
         win._toggle_language()
         self.assertEqual(get_lang(), "en")
-        self.assertIn("Scenes", win.tabs.tabText(0))
+        self.assertEqual(win.tabs.tabText(0), "🖼 Canvas")
 
         win._toggle_language()
         self.assertEqual(get_lang(), "vi")
@@ -205,6 +213,20 @@ class TestWhiteboardSuite(unittest.TestCase):
         self.assertEqual(win.keyframes[0].hand_id, "pencil_classic")
         win._on_mode_btn_clicked(MODE_LINE_ONLY)
         self.assertEqual(win.keyframes[0].mode, MODE_LINE_ONLY)
+
+        # Kiểm tra Undo / Redo + Trim + Split trên Timeline
+        win._on_tl_kf_trimmed(0, 6.0)
+        self.assertEqual(win.keyframes[0].duration_sec, 6.0)
+        win._on_tl_drag_finished()
+        win.seek_to(int(round(3.0 * win.media.fps)))
+        win.list_texts.setCurrentRow(-1)
+        win.split_at_playhead()
+        self.assertEqual(len(win.keyframes), 2)
+        win.undo()
+        self.assertEqual(len(win.keyframes), 1)
+        win.redo()
+        self.assertEqual(len(win.keyframes), 2)
+
         win.is_dirty = False
         win.close()
 

@@ -1,3 +1,4 @@
+import copy
 import os
 from collections import OrderedDict
 from typing import Dict, List, Optional, Tuple
@@ -5,15 +6,15 @@ from typing import Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtGui import QFont, QKeySequence, QShortcut
+from PyQt6.QtGui import QFont, QIcon, QKeySequence, QPixmap, QShortcut
 from PyQt6.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
     QFormLayout, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
-    QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea,
+    QMainWindow, QMessageBox, QPushButton, QScrollArea,
     QSlider, QTabWidget, QTextEdit, QVBoxLayout, QWidget
 )
 
-from core.audio import AudioSettings, probe_duration
+from core.audio import AudioSettings, extract_waveform_peaks, probe_duration
 from core.engine import (
     DRAW_MODES, Keyframe, MODE_LINE_COLOR, WhiteboardEngine,
     normalize_easing, normalize_mode
@@ -22,15 +23,17 @@ from core.hand_tools import (
     HandPreset, detect_pen_tip, imread_unicode,
     load_hand_presets, remove_solid_background, trim_and_pad_hand
 )
+from core.history import CommandHistory
 from core.i18n import get_lang, set_lang, tr
 from core.media import CANVAS_RESOLUTIONS, PAPER_STYLES, MediaProvider
 from core.project import PROJECT_EXT, load_project, save_project
 from core.text_writer import TEXT_COLORS, TEXT_FONTS, TextItem, TextRenderer
 from core.workers import ExportThread, SceneAnalyzerThread, compose_frame
-from ui.styles import STUDIO_QSS
+from ui.export_dialog import ExportDialog
+from ui.styles import get_qss
 from ui.widgets import (
     HandGalleryWidget, HandTipPickerWidget, IMAGE_EXTS,
-    PROJECT_EXTS, PreviewStageWidget, TimelineWidget, VIDEO_EXTS
+    MultiTrackTimelineWidget, PROJECT_EXTS, PreviewStageWidget, VIDEO_EXTS
 )
 
 
@@ -39,10 +42,14 @@ class WhiteboardStudioWindow(QMainWindow):
         super().__init__()
         self.assets_dir = assets_dir
         self.hands_dir = os.path.join(assets_dir, "hands")
+        self.theme = "dark"
 
-        self.resize(1380, 850)
-        self.setMinimumSize(1120, 700)
-        self.setStyleSheet(STUDIO_QSS)
+        self.resize(1420, 880)
+        self.setMinimumSize(1140, 720)
+
+        icon_p = os.path.join(assets_dir, "brand", "app_icon.png")
+        if os.path.exists(icon_p):
+            self.setWindowIcon(QIcon(icon_p))
 
         self.media = MediaProvider()
         self.current_frame_idx = 0
@@ -53,10 +60,12 @@ class WhiteboardStudioWindow(QMainWindow):
         self.audio = AudioSettings()
         self.project_path: Optional[str] = None
         self.is_dirty: bool = False
+        self.history = CommandHistory(max_steps=40)
 
         self.plan_cache: OrderedDict[Tuple[int, int, str], dict] = OrderedDict()
         self._preview_session: dict = {}
         self._text_renderer = TextRenderer()
+        self._is_fullscreen_preview = False
 
         self.presets: List[HandPreset] = []
         self.custom_hands: List[Tuple[HandPreset, np.ndarray]] = []
@@ -68,11 +77,13 @@ class WhiteboardStudioWindow(QMainWindow):
 
         self.analyzer: Optional[SceneAnalyzerThread] = None
         self.exporter: Optional[ExportThread] = None
+        self._export_dlg: Optional[ExportDialog] = None
 
         self._load_preset_hands()
         self._init_timers()
         self._build_ui()
         self._bind_shortcuts()
+        self._apply_theme("dark")
         self._retranslate_ui()
         self._sync_hand_inspector()
         self._update_project_badge()
@@ -103,13 +114,78 @@ class WhiteboardStudioWindow(QMainWindow):
     def _bind_shortcuts(self):
         QShortcut(QKeySequence(Qt.Key.Key_Space), self, activated=self.toggle_play)
         QShortcut(QKeySequence(Qt.Key.Key_K), self, activated=self.add_keyframe_at_current)
+        QShortcut(QKeySequence(Qt.Key.Key_S), self, activated=self.split_at_playhead)
         QShortcut(QKeySequence(Qt.Key.Key_Delete), self, activated=self.delete_selected_kf)
         QShortcut(QKeySequence(Qt.Key.Key_Left), self, activated=lambda: self._step_frame(-1))
         QShortcut(QKeySequence(Qt.Key.Key_Right), self, activated=lambda: self._step_frame(1))
         QShortcut(QKeySequence("Shift+Left"), self, activated=lambda: self._step_frame(-10))
         QShortcut(QKeySequence("Shift+Right"), self, activated=lambda: self._step_frame(10))
+        QShortcut(QKeySequence("Ctrl+Z"), self, activated=self.undo)
+        QShortcut(QKeySequence("Ctrl+Y"), self, activated=self.redo)
         QShortcut(QKeySequence("Ctrl+S"), self, activated=self.save_project_dialog)
         QShortcut(QKeySequence("Ctrl+O"), self, activated=self.open_project_dialog)
+        QShortcut(QKeySequence(Qt.Key.Key_F11), self, activated=self._toggle_fullscreen_preview)
+
+    # ==========================================================
+    # UNDO / REDO SNAPSHOTS
+    # ==========================================================
+    def _capture_snapshot(self) -> dict:
+        return {
+            "clips": [(c.path, c.duration_sec) for c in self.media.image_clips],
+            "keyframes": copy.deepcopy(self.keyframes),
+            "texts": copy.deepcopy(self.texts),
+            "audio": copy.deepcopy(self.audio),
+            "paper_style": self.media.paper_style,
+            "resolution_key": self.media.resolution_key,
+            "scenes": list(self.scenes),
+            "frame": self.current_frame_idx,
+        }
+
+    def _push_undo(self):
+        self.history.push(self._capture_snapshot())
+        self._update_undo_buttons()
+
+    def _restore_snapshot(self, snap: dict):
+        if self.media.source_type == "images":
+            cur_paths = [(c.path, c.duration_sec) for c in self.media.image_clips]
+            if cur_paths != snap["clips"]:
+                self.media.reset()
+                for p, d in snap["clips"]:
+                    self.media.add_images([p], sec_each=d)
+        self.media.set_paper_and_resolution(snap["paper_style"], snap["resolution_key"])
+        self.keyframes = snap["keyframes"]
+        self.texts = snap["texts"]
+        self.audio = snap["audio"]
+        self.scenes = snap["scenes"]
+
+        self._preview_session.clear()
+        self._text_renderer.clear()
+        self.plan_cache.clear()
+        self._refresh_slide_list()
+        self._refresh_kf_list()
+        self._refresh_text_list()
+        self._refresh_audio_labels()
+        self._refresh_timeline()
+        self._update_project_badge()
+        self._update_undo_buttons()
+        self.seek_to(snap.get("frame", 0))
+        self._mark_dirty()
+
+    def undo(self):
+        snap = self.history.undo(self._capture_snapshot())
+        if snap is not None:
+            self._restore_snapshot(snap)
+
+    def redo(self):
+        snap = self.history.redo(self._capture_snapshot())
+        if snap is not None:
+            self._restore_snapshot(snap)
+
+    def _update_undo_buttons(self):
+        for b in (self.btn_undo, self.btn_tl_undo):
+            b.setEnabled(self.history.can_undo())
+        for b in (self.btn_redo, self.btn_tl_redo):
+            b.setEnabled(self.history.can_redo())
 
     def _mark_dirty(self, dirty: bool = True):
         self.is_dirty = dirty
@@ -122,7 +198,7 @@ class WhiteboardStudioWindow(QMainWindow):
         self.setWindowTitle(f"{base} — {name}{star}" if name else f"{base}{star}")
 
     # ==========================================================
-    # XÂY DỰNG GIAO DIỆN
+    # XÂY DỰNG GIAO DIỆN COMMERCIAL STUDIO
     # ==========================================================
     def _build_ui(self):
         central = QWidget()
@@ -131,44 +207,93 @@ class WhiteboardStudioWindow(QMainWindow):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        # ----- 1. TOP TOOLBAR -----
+        # ----- 1. TOP TOOLBAR (3 NHÓM RÕ RÀNG + CTA XUẤT VIDEO) -----
         topbar = QFrame()
         topbar.setObjectName("TopBar")
-        topbar.setFixedHeight(52)
+        topbar.setFixedHeight(54)
         tb = QHBoxLayout(topbar)
         tb.setContentsMargins(12, 6, 12, 6)
-        tb.setSpacing(8)
+        tb.setSpacing(10)
 
+        # Thương hiệu: Icon App + Whiteboard Studio PRO + KryonX
+        brand_box = QHBoxLayout()
+        brand_box.setSpacing(7)
+        lbl_ic = QLabel()
+        icon_p = os.path.join(self.assets_dir, "brand", "app_icon.png")
+        if os.path.exists(icon_p):
+            lbl_ic.setPixmap(QPixmap(icon_p).scaled(28, 28, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
         self.lbl_brand = QLabel()
         self.lbl_brand.setObjectName("AppBrand")
-        tb.addWidget(self.lbl_brand)
+        lbl_pro = QLabel("PRO")
+        lbl_pro.setObjectName("ProBadge")
+        self.lbl_kryonx = QLabel()
+        self.lbl_kryonx.setObjectName("MutedLabel")
+        self.lbl_kryonx.setStyleSheet("font-size: 11px; font-weight: 600;")
+        brand_box.addWidget(lbl_ic)
+        brand_box.addWidget(self.lbl_brand)
+        brand_box.addWidget(lbl_pro)
+        brand_box.addWidget(self.lbl_kryonx)
+        tb.addLayout(brand_box)
 
+        # Nhóm 1: Dự án (Mở, Lưu, Undo, Redo)
+        grp1 = QFrame()
+        grp1.setObjectName("GroupPill")
+        g1 = QHBoxLayout(grp1)
+        g1.setContentsMargins(4, 3, 4, 3)
+        g1.setSpacing(4)
         self.btn_open_proj = QPushButton()
+        self.btn_open_proj.setObjectName("ghostBtn")
         self.btn_open_proj.clicked.connect(self.open_project_dialog)
         self.btn_save_proj = QPushButton()
+        self.btn_save_proj.setObjectName("ghostBtn")
         self.btn_save_proj.clicked.connect(self.save_project_dialog)
-        tb.addWidget(self.btn_open_proj)
-        tb.addWidget(self.btn_save_proj)
+        self.btn_undo = QPushButton("↶")
+        self.btn_undo.setObjectName("ghostBtn")
+        self.btn_undo.setFixedWidth(30)
+        self.btn_undo.setEnabled(False)
+        self.btn_undo.clicked.connect(self.undo)
+        self.btn_redo = QPushButton("↷")
+        self.btn_redo.setObjectName("ghostBtn")
+        self.btn_redo.setFixedWidth(30)
+        self.btn_redo.setEnabled(False)
+        self.btn_redo.clicked.connect(self.redo)
+        g1.addWidget(self.btn_open_proj)
+        g1.addWidget(self.btn_save_proj)
+        g1.addWidget(self.btn_undo)
+        g1.addWidget(self.btn_redo)
+        tb.addWidget(grp1)
 
-        sep1 = QFrame()
-        sep1.setFrameShape(QFrame.Shape.VLine)
-        sep1.setStyleSheet("color: #283044;")
-        tb.addWidget(sep1)
-
+        # Nhóm 2: Nội dung (Thêm Ảnh, Nhập Video)
+        grp2 = QFrame()
+        grp2.setObjectName("GroupPill")
+        g2 = QHBoxLayout(grp2)
+        g2.setContentsMargins(4, 3, 4, 3)
+        g2.setSpacing(4)
         self.btn_open_i = QPushButton()
-        self.btn_open_i.setObjectName("primary")
+        self.btn_open_i.setObjectName("ghostBtn")
         self.btn_open_i.clicked.connect(self.add_images_dialog)
         self.btn_open_v = QPushButton()
+        self.btn_open_v.setObjectName("ghostBtn")
         self.btn_open_v.clicked.connect(self.load_video_dialog)
-        tb.addWidget(self.btn_open_i)
-        tb.addWidget(self.btn_open_v)
+        g2.addWidget(self.btn_open_i)
+        g2.addWidget(self.btn_open_v)
+        tb.addWidget(grp2)
 
+        # Nhóm 3: Công cụ AI (Quét cảnh, Tự gắn Key)
+        grp3 = QFrame()
+        grp3.setObjectName("GroupPill")
+        g3 = QHBoxLayout(grp3)
+        g3.setContentsMargins(4, 3, 4, 3)
+        g3.setSpacing(4)
         self.btn_scan_scenes = QPushButton()
+        self.btn_scan_scenes.setObjectName("ghostBtn")
         self.btn_scan_scenes.clicked.connect(self.analyze_scenes)
         self.btn_auto_keys = QPushButton()
+        self.btn_auto_keys.setObjectName("ghostBtn")
         self.btn_auto_keys.clicked.connect(self.auto_apply_scene_keys)
-        tb.addWidget(self.btn_scan_scenes)
-        tb.addWidget(self.btn_auto_keys)
+        g3.addWidget(self.btn_scan_scenes)
+        g3.addWidget(self.btn_auto_keys)
+        tb.addWidget(grp3)
 
         tb.addStretch()
 
@@ -176,19 +301,24 @@ class WhiteboardStudioWindow(QMainWindow):
         self.lbl_status_pill.setObjectName("StatusPill")
         tb.addWidget(self.lbl_status_pill)
 
-        self.btn_lang = QPushButton("🇻🇳 VI")
-        self.btn_lang.setObjectName("langBtn")
+        self.btn_theme = QPushButton("🌙")
+        self.btn_theme.setFixedWidth(36)
+        self.btn_theme.clicked.connect(self._toggle_theme)
+        tb.addWidget(self.btn_theme)
+
+        self.btn_lang = QPushButton("VI")
+        self.btn_lang.setFixedWidth(38)
         self.btn_lang.clicked.connect(self._toggle_language)
         tb.addWidget(self.btn_lang)
 
         self.btn_top_export = QPushButton()
-        self.btn_top_export.setObjectName("success")
-        self.btn_top_export.clicked.connect(self.export_video)
+        self.btn_top_export.setObjectName("primary")
+        self.btn_top_export.clicked.connect(self.open_export_dialog)
         tb.addWidget(self.btn_top_export)
 
         outer.addWidget(topbar)
 
-        # ----- 2. BODY -----
+        # ----- 2. BODY: CANVAS STAGE + SIDEBAR INSPECTOR -----
         body = QWidget()
         b_lay = QHBoxLayout(body)
         b_lay.setContentsMargins(0, 0, 0, 0)
@@ -196,48 +326,108 @@ class WhiteboardStudioWindow(QMainWindow):
 
         left_col = QWidget()
         l_lay = QVBoxLayout(left_col)
-        l_lay.setContentsMargins(12, 10, 12, 8)
-        l_lay.setSpacing(8)
+        l_lay.setContentsMargins(10, 8, 10, 8)
+        l_lay.setSpacing(6)
 
-        self.stage = PreviewStageWidget()
+        self.stage = PreviewStageWidget(assets_dir=self.assets_dir)
+
+        # Canvas Top Control Bar (Zoom, Fit, 100%, Grid, Fullscreen, Canvas Size)
+        c_bar = QFrame()
+        c_bar.setObjectName("CanvasToolBar")
+        c_bar.setFixedHeight(36)
+        cb_lay = QHBoxLayout(c_bar)
+        cb_lay.setContentsMargins(8, 2, 8, 2)
+        cb_lay.setSpacing(6)
+
+        self.lbl_canvas_dim = QLabel("1280 × 720")
+        self.lbl_canvas_dim.setObjectName("ValueBadge")
+        cb_lay.addWidget(self.lbl_canvas_dim)
+
+        cb_lay.addStretch()
+
+        b_zout = QPushButton("−")
+        b_zout.setObjectName("ghostBtn")
+        b_zout.setFixedWidth(28)
+        b_zout.clicked.connect(lambda: self.stage.step_zoom(-0.15))
+
+        self.b_zfit = QPushButton()
+        self.b_zfit.setObjectName("ghostBtn")
+        self.b_zfit.clicked.connect(self.stage.set_zoom_fit)
+
+        b_z100 = QPushButton("100%")
+        b_z100.setObjectName("ghostBtn")
+        b_z100.clicked.connect(lambda: self.stage.set_zoom_level(1.0))
+
+        b_zin = QPushButton("+")
+        b_zin.setObjectName("ghostBtn")
+        b_zin.setFixedWidth(28)
+        b_zin.clicked.connect(lambda: self.stage.step_zoom(0.15))
+
+        self.lbl_zoom_val = QLabel("Fit")
+        self.lbl_zoom_val.setObjectName("MutedLabel")
+        self.lbl_zoom_val.setMinimumWidth(46)
+
+        self.b_grid = QPushButton()
+        self.b_grid.setObjectName("ghostBtn")
+        self.b_grid.setCheckable(True)
+        self.b_grid.toggled.connect(self.stage.set_grid)
+
+        self.b_fullscreen = QPushButton()
+        self.b_fullscreen.setObjectName("ghostBtn")
+        self.b_fullscreen.clicked.connect(self._toggle_fullscreen_preview)
+
+        cb_lay.addWidget(b_zout)
+        cb_lay.addWidget(self.b_zfit)
+        cb_lay.addWidget(b_z100)
+        cb_lay.addWidget(b_zin)
+        cb_lay.addWidget(self.lbl_zoom_val)
+        cb_lay.addWidget(self.b_grid)
+        cb_lay.addWidget(self.b_fullscreen)
+        l_lay.addWidget(c_bar)
+
+        # Stage
         self.stage.files_dropped.connect(self._handle_dropped_files)
         self.stage.request_try_sample.connect(self.load_sample_project)
         self.stage.request_load_video.connect(self.load_video_dialog)
         self.stage.request_load_images.connect(self.add_images_dialog)
         self.stage.request_open_project.connect(self.open_project_dialog)
+        self.stage.text_dragged.connect(self._on_canvas_text_dragged)
+        self.stage.text_drag_finished.connect(self._on_canvas_text_drag_finished)
+        self.stage.zoom_changed.connect(self.lbl_zoom_val.setText)
         l_lay.addWidget(self.stage, stretch=1)
 
-        # Transport
+        # Transport Bar
         transport = QFrame()
         transport.setObjectName("TransportBar")
-        transport.setFixedHeight(44)
+        transport.setFixedHeight(40)
         tr_lay = QHBoxLayout(transport)
-        tr_lay.setContentsMargins(10, 4, 10, 4)
+        tr_lay.setContentsMargins(10, 3, 10, 3)
         tr_lay.setSpacing(8)
 
         self.btn_prev = QPushButton("⏮")
-        self.btn_prev.setFixedWidth(36)
+        self.btn_prev.setObjectName("ghostBtn")
+        self.btn_prev.setFixedWidth(34)
         self.btn_prev.clicked.connect(lambda: self._step_frame(-1))
 
         self.btn_play = QPushButton()
         self.btn_play.setObjectName("primary")
-        self.btn_play.setMinimumWidth(96)
+        self.btn_play.setMinimumWidth(92)
         self.btn_play.clicked.connect(self.toggle_play)
 
         self.btn_next = QPushButton("⏭")
-        self.btn_next.setFixedWidth(36)
+        self.btn_next.setObjectName("ghostBtn")
+        self.btn_next.setFixedWidth(34)
         self.btn_next.clicked.connect(lambda: self._step_frame(1))
 
         self.lbl_time = QLabel("00:00.0 / 00:00.0")
         self.lbl_time.setFont(QFont("Consolas", 11))
-        self.lbl_time.setStyleSheet("color: #CBD5E1; padding: 0 6px;")
+        self.lbl_time.setStyleSheet("padding: 0 6px;")
 
         self.chk_live_fx = QCheckBox()
         self.chk_live_fx.setChecked(True)
         self.chk_live_fx.stateChanged.connect(self.refresh_frame)
 
         self.btn_add_key = QPushButton()
-        self.btn_add_key.setObjectName("accent")
         self.btn_add_key.clicked.connect(self.add_keyframe_at_current)
 
         tr_lay.addWidget(self.btn_prev)
@@ -249,38 +439,81 @@ class WhiteboardStudioWindow(QMainWindow):
         tr_lay.addWidget(self.btn_add_key)
         l_lay.addWidget(transport)
 
-        self.timeline = TimelineWidget()
+        # Timeline Toolbar (Undo, Redo, Split, Delete, Timeline Zoom)
+        tl_bar = QFrame()
+        tl_bar.setObjectName("TimelineToolbar")
+        tl_bar.setFixedHeight(34)
+        tlb = QHBoxLayout(tl_bar)
+        tlb.setContentsMargins(8, 2, 8, 2)
+        tlb.setSpacing(6)
+
+        self.btn_tl_undo = QPushButton()
+        self.btn_tl_undo.setObjectName("ghostBtn")
+        self.btn_tl_undo.setEnabled(False)
+        self.btn_tl_undo.clicked.connect(self.undo)
+
+        self.btn_tl_redo = QPushButton()
+        self.btn_tl_redo.setObjectName("ghostBtn")
+        self.btn_tl_redo.setEnabled(False)
+        self.btn_tl_redo.clicked.connect(self.redo)
+
+        self.btn_split = QPushButton()
+        self.btn_split.setObjectName("ghostBtn")
+        self.btn_split.clicked.connect(self.split_at_playhead)
+
+        tlb.addWidget(self.btn_tl_undo)
+        tlb.addWidget(self.btn_tl_redo)
+        tlb.addWidget(self.btn_split)
+        tlb.addStretch()
+
+        self.lbl_tl_zoom = QLabel()
+        self.lbl_tl_zoom.setObjectName("MutedLabel")
+        self.sld_tl_zoom = QSlider(Qt.Orientation.Horizontal)
+        self.sld_tl_zoom.setRange(20, 150)
+        self.sld_tl_zoom.setValue(46)
+        self.sld_tl_zoom.setFixedWidth(110)
+        self.sld_tl_zoom.valueChanged.connect(lambda v: self.timeline.set_zoom(float(v)))
+        tlb.addWidget(self.lbl_tl_zoom)
+        tlb.addWidget(self.sld_tl_zoom)
+        l_lay.addWidget(tl_bar)
+
+        # Multi-Track Timeline (V1/V2/V3/A1/A2)
+        self.timeline = MultiTrackTimelineWidget()
         self.timeline.seek_requested.connect(self.seek_to)
-        self.timeline.keyframe_selected.connect(self._on_timeline_select_kf)
-        self.timeline.keyframe_moved.connect(self._on_timeline_move_kf)
-        self.timeline.text_selected.connect(self._on_timeline_select_text)
+        self.timeline.clip_selected.connect(self._on_tl_clip_selected)
+        self.timeline.clip_reordered.connect(self._on_tl_clip_reordered)
+        self.timeline.clip_trimmed.connect(self._on_tl_clip_trimmed)
+        self.timeline.keyframe_selected.connect(self._on_tl_kf_selected)
+        self.timeline.keyframe_moved.connect(self._on_tl_kf_moved)
+        self.timeline.keyframe_trimmed.connect(self._on_tl_kf_trimmed)
+        self.timeline.text_selected.connect(self._on_tl_text_selected)
+        self.timeline.text_moved.connect(self._on_tl_text_moved)
+        self.timeline.text_trimmed.connect(self._on_tl_text_trimmed)
+        self.timeline.voice_moved.connect(self._on_tl_voice_moved)
+        self.timeline.drag_finished.connect(self._on_tl_drag_finished)
         l_lay.addWidget(self.timeline)
 
-        self.lbl_legend = QLabel()
-        self.lbl_legend.setStyleSheet("color: #64748B; font-size: 11px;")
-        l_lay.addWidget(self.lbl_legend)
-
-        # ----- INSPECTOR 4 TAB -----
-        inspector = QFrame()
-        inspector.setObjectName("InspectorPanel")
-        inspector.setFixedWidth(404)
-        ins_lay = QVBoxLayout(inspector)
+        # ----- 3. RIGHT INSPECTOR (4 TAB GỌN GÀNG) -----
+        self.inspector = QFrame()
+        self.inspector.setObjectName("InspectorPanel")
+        self.inspector.setFixedWidth(372)
+        ins_lay = QVBoxLayout(self.inspector)
         ins_lay.setContentsMargins(8, 8, 8, 8)
         ins_lay.setSpacing(6)
 
         self.tabs = QTabWidget()
-        self.tabs.addTab(self._build_tab_effects(), "")
+        self.tabs.addTab(self._build_tab_canvas(), "")
+        self.tabs.addTab(self._build_tab_draw_and_hand(), "")
         self.tabs.addTab(self._build_tab_text(), "")
-        self.tabs.addTab(self._build_tab_hands(), "")
-        self.tabs.addTab(self._build_tab_export(), "")
+        self.tabs.addTab(self._build_tab_audio(), "")
         ins_lay.addWidget(self.tabs)
 
         b_lay.addWidget(left_col, stretch=1)
-        b_lay.addWidget(inspector)
+        b_lay.addWidget(self.inspector)
         outer.addWidget(body, stretch=1)
 
     def _wrap_scroll(self, widget: QWidget) -> QScrollArea:
-        widget.setMaximumWidth(366)
+        widget.setMaximumWidth(346)
         sa = QScrollArea()
         sa.setWidgetResizable(True)
         sa.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -298,8 +531,51 @@ class WhiteboardStudioWindow(QMainWindow):
         lay.addWidget(lbl)
         return card, lay, lbl
 
-    # ---------- TAB 1: CẢNH & VẼ ----------
-    def _build_tab_effects(self) -> QWidget:
+    # ---------- TAB 1: CANVAS ----------
+    def _build_tab_canvas(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(4, 6, 4, 8)
+        lay.setSpacing(10)
+
+        c_can, cn_lay, self.sec_canvas_title = self._make_card()
+        form = QFormLayout()
+        form.setVerticalSpacing(9)
+        self.lbl_paper_row = QLabel()
+        self.cmb_paper = QComboBox()
+        self.cmb_paper.currentIndexChanged.connect(self._on_paper_or_res_changed)
+        form.addRow(self.lbl_paper_row, self.cmb_paper)
+
+        self.lbl_res_row = QLabel()
+        self.cmb_res = QComboBox()
+        self.cmb_res.currentIndexChanged.connect(self._on_paper_or_res_changed)
+        form.addRow(self.lbl_res_row, self.cmb_res)
+        cn_lay.addLayout(form)
+        lay.addWidget(c_can)
+
+        c_sl, cs_lay, self.sec_slides_title = self._make_card()
+        self.list_slides = QListWidget()
+        self.list_slides.setMinimumHeight(130)
+        self.list_slides.setMaximumHeight(200)
+        cs_lay.addWidget(self.list_slides)
+
+        s_btns = QHBoxLayout()
+        self.b_add_more_slides = QPushButton()
+        self.b_add_more_slides.setObjectName("primary")
+        self.b_add_more_slides.clicked.connect(self.add_images_dialog)
+        self.b_del_slide = QPushButton()
+        self.b_del_slide.setObjectName("danger")
+        self.b_del_slide.clicked.connect(self._remove_selected_slide)
+        s_btns.addWidget(self.b_add_more_slides)
+        s_btns.addWidget(self.b_del_slide)
+        cs_lay.addLayout(s_btns)
+        lay.addWidget(c_sl)
+
+        lay.addStretch()
+        return self._wrap_scroll(page)
+
+    # ---------- TAB 2: VẼ & TAY 2D ----------
+    def _build_tab_draw_and_hand(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
         lay.setContentsMargins(4, 6, 4, 8)
@@ -307,17 +583,19 @@ class WhiteboardStudioWindow(QMainWindow):
 
         c_list, cl_lay, self.sec_kf_title = self._make_card()
         self.list_kf = QListWidget()
-        self.list_kf.setMinimumHeight(105)
-        self.list_kf.setMaximumHeight(140)
+        self.list_kf.setMinimumHeight(85)
+        self.list_kf.setMaximumHeight(115)
         self.list_kf.currentRowChanged.connect(self._on_list_select_kf)
         cl_lay.addWidget(self.list_kf)
 
         kf_btns = QHBoxLayout()
         self.b_add_kf = QPushButton()
         self.b_add_kf.clicked.connect(self.add_keyframe_at_current)
-        self.b_slide_up = QPushButton()
+        self.b_slide_up = QPushButton("⬆")
+        self.b_slide_up.setFixedWidth(36)
         self.b_slide_up.clicked.connect(lambda: self._move_selected_slide(-1))
-        self.b_slide_dn = QPushButton()
+        self.b_slide_dn = QPushButton("⬇")
+        self.b_slide_dn.setFixedWidth(36)
         self.b_slide_dn.clicked.connect(lambda: self._move_selected_slide(1))
         self.b_del_kf = QPushButton()
         self.b_del_kf.setObjectName("danger")
@@ -345,9 +623,7 @@ class WhiteboardStudioWindow(QMainWindow):
 
         c_tune, ct_lay, self.sec_tune_title = self._make_card()
         form = QFormLayout()
-        form.setVerticalSpacing(9)
-        form.setHorizontalSpacing(10)
-
+        form.setVerticalSpacing(8)
         self.lbl_dur_row = QLabel()
         self.spn_dur = QDoubleSpinBox()
         self.spn_dur.setRange(1.0, 20.0)
@@ -386,12 +662,62 @@ class WhiteboardStudioWindow(QMainWindow):
         self.btn_apply_all = QPushButton()
         self.btn_apply_all.clicked.connect(self._apply_effect_to_all_kfs)
         ct_lay.addWidget(self.btn_apply_all)
-
         lay.addWidget(c_tune)
+
+        # Mẫu bàn tay 2D tích hợp gọn bên dưới
+        c_gal, cg_lay, self.sec_hand_gal_title = self._make_card()
+        self.hand_gallery = HandGalleryWidget()
+        self.hand_gallery.set_presets(self.presets, self.hand_map, self.active_hand_id)
+        self.hand_gallery.preset_selected.connect(self._on_select_hand_preset)
+        cg_lay.addWidget(self.hand_gallery)
+
+        self.chk_hand_apply_all = QCheckBox()
+        self.chk_hand_apply_all.setChecked(True)
+        cg_lay.addWidget(self.chk_hand_apply_all)
+
+        self.btn_upload_hand = QPushButton()
+        self.btn_upload_hand.clicked.connect(self.load_custom_hand)
+        cg_lay.addWidget(self.btn_upload_hand)
+        lay.addWidget(c_gal)
+
+        c_cal, cc_lay, self.sec_hand_cal_title = self._make_card()
+        sc_row = QHBoxLayout()
+        self.lbl_sc_title = QLabel()
+        self.sld_scale = QSlider(Qt.Orientation.Horizontal)
+        self.sld_scale.setRange(25, 160)
+        self.sld_scale.setValue(int(round(self.active_hand_scale * 100)))
+        self.lbl_scale_val = QLabel(f"{int(round(self.active_hand_scale * 100))}%")
+        self.lbl_scale_val.setObjectName("ValueBadge")
+        self.sld_scale.valueChanged.connect(self._on_scale_slider_changed)
+        sc_row.addWidget(self.lbl_sc_title)
+        sc_row.addWidget(self.sld_scale, stretch=1)
+        sc_row.addWidget(self.lbl_scale_val)
+        cc_lay.addLayout(sc_row)
+
+        self.lbl_tip_hint = QLabel()
+        self.lbl_tip_hint.setObjectName("MutedLabel")
+        self.lbl_tip_hint.setWordWrap(True)
+        cc_lay.addWidget(self.lbl_tip_hint)
+
+        self.tip_picker = HandTipPickerWidget()
+        self.tip_picker.tip_changed.connect(self._on_tip_picked)
+        cc_lay.addWidget(self.tip_picker, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        tip_foot = QHBoxLayout()
+        self.lbl_tip_coords = QLabel()
+        self.lbl_tip_coords.setObjectName("MutedLabel")
+        self.btn_auto_tip = QPushButton()
+        self.btn_auto_tip.clicked.connect(self._auto_detect_current_tip)
+        tip_foot.addWidget(self.lbl_tip_coords)
+        tip_foot.addStretch()
+        tip_foot.addWidget(self.btn_auto_tip)
+        cc_lay.addLayout(tip_foot)
+        lay.addWidget(c_cal)
+
         lay.addStretch()
         return self._wrap_scroll(page)
 
-    # ---------- TAB 2: CHỮ VIẾT TAY ----------
+    # ---------- TAB 3: CHỮ VIẾT TAY ----------
     def _build_tab_text(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
@@ -400,8 +726,8 @@ class WhiteboardStudioWindow(QMainWindow):
 
         c_list, cl_lay, self.sec_txt_list_title = self._make_card()
         self.list_texts = QListWidget()
-        self.list_texts.setMinimumHeight(90)
-        self.list_texts.setMaximumHeight(125)
+        self.list_texts.setMinimumHeight(85)
+        self.list_texts.setMaximumHeight(120)
         self.list_texts.currentRowChanged.connect(self._on_list_select_text)
         cl_lay.addWidget(self.list_texts)
 
@@ -420,7 +746,7 @@ class WhiteboardStudioWindow(QMainWindow):
         c_edit, ce_lay, self.sec_txt_edit_title = self._make_card()
         self.lbl_txt_content = QLabel()
         self.txt_edit = QTextEdit()
-        self.txt_edit.setFixedHeight(64)
+        self.txt_edit.setFixedHeight(62)
         self.txt_edit.textChanged.connect(self._on_text_param_changed)
         ce_lay.addWidget(self.lbl_txt_content)
         ce_lay.addWidget(self.txt_edit)
@@ -451,11 +777,11 @@ class WhiteboardStudioWindow(QMainWindow):
         self._active_text_color = "black"
         for cid, (b, g, r) in TEXT_COLORS.items():
             btn = QPushButton()
-            btn.setFixedSize(26, 26)
+            btn.setFixedSize(24, 24)
             btn.setCheckable(True)
             btn.setStyleSheet(
-                f"QPushButton {{ background-color: rgb({r},{g},{b}); border: 2px solid #334155; border-radius: 13px; padding: 0; }}"
-                f"QPushButton:checked {{ border: 3px solid #38BDF8; }}"
+                f"QPushButton {{ background-color: rgb({r},{g},{b}); border: 2px solid #475569; border-radius: 12px; padding: 0; }}"
+                f"QPushButton:checked {{ border: 3px solid #6366F1; }}"
             )
             btn.clicked.connect(lambda _c, k=cid: self._on_pick_text_color(k))
             self.color_btns[cid] = btn
@@ -528,90 +854,27 @@ class WhiteboardStudioWindow(QMainWindow):
         lay.addStretch()
         return self._wrap_scroll(page)
 
-    # ---------- TAB 3: BÀN TAY 2D ----------
-    def _build_tab_hands(self) -> QWidget:
+    # ---------- TAB 4: ÂM THANH ----------
+    def _build_tab_audio(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
         lay.setContentsMargins(4, 6, 4, 8)
         lay.setSpacing(10)
 
-        c_gal, cg_lay, self.sec_hand_gal_title = self._make_card()
-        self.hand_gallery = HandGalleryWidget()
-        self.hand_gallery.set_presets(self.presets, self.hand_map, self.active_hand_id)
-        self.hand_gallery.preset_selected.connect(self._on_select_hand_preset)
-        cg_lay.addWidget(self.hand_gallery)
-
-        self.chk_hand_apply_all = QCheckBox()
-        self.chk_hand_apply_all.setChecked(True)
-        cg_lay.addWidget(self.chk_hand_apply_all)
-
-        self.btn_upload_hand = QPushButton()
-        self.btn_upload_hand.clicked.connect(self.load_custom_hand)
-        cg_lay.addWidget(self.btn_upload_hand)
-        lay.addWidget(c_gal)
-
-        c_cal, cc_lay, self.sec_hand_cal_title = self._make_card()
-        sc_row = QHBoxLayout()
-        self.lbl_sc_title = QLabel()
-        self.sld_scale = QSlider(Qt.Orientation.Horizontal)
-        self.sld_scale.setRange(25, 160)
-        self.sld_scale.setValue(int(round(self.active_hand_scale * 100)))
-        self.lbl_scale_val = QLabel(f"{int(round(self.active_hand_scale * 100))}%")
-        self.lbl_scale_val.setObjectName("ValueBadge")
-        self.sld_scale.valueChanged.connect(self._on_scale_slider_changed)
-        sc_row.addWidget(self.lbl_sc_title)
-        sc_row.addWidget(self.sld_scale, stretch=1)
-        sc_row.addWidget(self.lbl_scale_val)
-        cc_lay.addLayout(sc_row)
-
-        self.lbl_tip_hint = QLabel()
-        self.lbl_tip_hint.setObjectName("MutedLabel")
-        self.lbl_tip_hint.setWordWrap(True)
-        cc_lay.addWidget(self.lbl_tip_hint)
-
-        self.tip_picker = HandTipPickerWidget()
-        self.tip_picker.tip_changed.connect(self._on_tip_picked)
-        cc_lay.addWidget(self.tip_picker, alignment=Qt.AlignmentFlag.AlignCenter)
-
-        tip_foot = QHBoxLayout()
-        self.lbl_tip_coords = QLabel()
-        self.lbl_tip_coords.setObjectName("MutedLabel")
-        self.btn_auto_tip = QPushButton()
-        self.btn_auto_tip.clicked.connect(self._auto_detect_current_tip)
-        tip_foot.addWidget(self.lbl_tip_coords)
-        tip_foot.addStretch()
-        tip_foot.addWidget(self.btn_auto_tip)
-        cc_lay.addLayout(tip_foot)
-
-        lay.addWidget(c_cal)
-        lay.addStretch()
-        return self._wrap_scroll(page)
-
-    # ---------- TAB 4: ÂM THANH & XUẤT ----------
-    def _build_tab_export(self) -> QWidget:
-        page = QWidget()
-        lay = QVBoxLayout(page)
-        lay.setContentsMargins(4, 6, 4, 8)
-        lay.setSpacing(10)
-
-        # Card 1: Nhạc nền & Giọng đọc
-        c_aud, ca_lay, self.sec_audio_title = self._make_card()
-
-        # Nhạc nền
+        c_mus, cm_lay, self.sec_music_title = self._make_card()
         m_row = QHBoxLayout()
-        self.lbl_music_row = QLabel()
         self.btn_pick_music = QPushButton()
+        self.btn_pick_music.setObjectName("primary")
         self.btn_pick_music.clicked.connect(self._pick_music)
         self.btn_clear_music = QPushButton()
         self.btn_clear_music.clicked.connect(self._clear_music)
-        m_row.addWidget(self.lbl_music_row)
         m_row.addWidget(self.btn_pick_music, stretch=1)
         m_row.addWidget(self.btn_clear_music)
-        ca_lay.addLayout(m_row)
+        cm_lay.addLayout(m_row)
 
         self.lbl_music_file = QLabel()
         self.lbl_music_file.setObjectName("MutedLabel")
-        ca_lay.addWidget(self.lbl_music_file)
+        cm_lay.addWidget(self.lbl_music_file)
 
         mv_row = QHBoxLayout()
         self.lbl_mvol_row = QLabel()
@@ -624,7 +887,7 @@ class WhiteboardStudioWindow(QMainWindow):
         mv_row.addWidget(self.lbl_mvol_row)
         mv_row.addWidget(self.sld_music_vol, stretch=1)
         mv_row.addWidget(self.lbl_music_vol)
-        ca_lay.addLayout(mv_row)
+        cm_lay.addLayout(mv_row)
 
         self.chk_music_loop = QCheckBox()
         self.chk_music_loop.setChecked(True)
@@ -632,24 +895,24 @@ class WhiteboardStudioWindow(QMainWindow):
         self.chk_music_fade = QCheckBox()
         self.chk_music_fade.setChecked(True)
         self.chk_music_fade.stateChanged.connect(self._on_audio_changed)
-        ca_lay.addWidget(self.chk_music_loop)
-        ca_lay.addWidget(self.chk_music_fade)
+        cm_lay.addWidget(self.chk_music_loop)
+        cm_lay.addWidget(self.chk_music_fade)
+        lay.addWidget(c_mus)
 
-        # Giọng đọc
+        c_voc, cv_lay, self.sec_voice_title = self._make_card()
         v_row = QHBoxLayout()
-        self.lbl_voice_row = QLabel()
         self.btn_pick_voice = QPushButton()
+        self.btn_pick_voice.setObjectName("primary")
         self.btn_pick_voice.clicked.connect(self._pick_voice)
         self.btn_clear_voice = QPushButton()
         self.btn_clear_voice.clicked.connect(self._clear_voice)
-        v_row.addWidget(self.lbl_voice_row)
         v_row.addWidget(self.btn_pick_voice, stretch=1)
         v_row.addWidget(self.btn_clear_voice)
-        ca_lay.addLayout(v_row)
+        cv_lay.addLayout(v_row)
 
         self.lbl_voice_file = QLabel()
         self.lbl_voice_file.setObjectName("MutedLabel")
-        ca_lay.addWidget(self.lbl_voice_file)
+        cv_lay.addWidget(self.lbl_voice_file)
 
         vv_row = QHBoxLayout()
         self.lbl_vvol_row = QLabel()
@@ -662,7 +925,7 @@ class WhiteboardStudioWindow(QMainWindow):
         vv_row.addWidget(self.lbl_vvol_row)
         vv_row.addWidget(self.sld_voice_vol, stretch=1)
         vv_row.addWidget(self.lbl_voice_vol)
-        ca_lay.addLayout(vv_row)
+        cv_lay.addLayout(vv_row)
 
         vs_row = QHBoxLayout()
         self.lbl_vstart_row = QLabel()
@@ -672,7 +935,7 @@ class WhiteboardStudioWindow(QMainWindow):
         self.spn_voice_start.valueChanged.connect(self._on_audio_changed)
         vs_row.addWidget(self.lbl_vstart_row)
         vs_row.addWidget(self.spn_voice_start)
-        ca_lay.addLayout(vs_row)
+        cv_lay.addLayout(vs_row)
 
         self.chk_duck = QCheckBox()
         self.chk_duck.setChecked(True)
@@ -680,81 +943,37 @@ class WhiteboardStudioWindow(QMainWindow):
         self.chk_audio = QCheckBox()
         self.chk_audio.setChecked(True)
         self.chk_audio.stateChanged.connect(self._on_audio_changed)
-        ca_lay.addWidget(self.chk_duck)
-        ca_lay.addWidget(self.chk_audio)
-        lay.addWidget(c_aud)
-
-        # Card 2: Nền giấy & Khổ video
-        c_can, cn_lay, self.sec_canvas_title = self._make_card()
-        form_c = QFormLayout()
-        form_c.setVerticalSpacing(8)
-        self.lbl_paper_row = QLabel()
-        self.cmb_paper = QComboBox()
-        self.cmb_paper.currentIndexChanged.connect(self._on_paper_or_res_changed)
-        form_c.addRow(self.lbl_paper_row, self.cmb_paper)
-
-        self.lbl_res_row = QLabel()
-        self.cmb_res = QComboBox()
-        self.cmb_res.currentIndexChanged.connect(self._on_paper_or_res_changed)
-        form_c.addRow(self.lbl_res_row, self.cmb_res)
-        cn_lay.addLayout(form_c)
-        lay.addWidget(c_can)
-
-        # Card 3: Slides
-        c_sl, cs_lay, self.sec_slides_title = self._make_card()
-        self.list_slides = QListWidget()
-        self.list_slides.setMinimumHeight(80)
-        self.list_slides.setMaximumHeight(115)
-        cs_lay.addWidget(self.list_slides)
-
-        s_btns = QHBoxLayout()
-        self.b_add_more_slides = QPushButton()
-        self.b_add_more_slides.clicked.connect(self.add_images_dialog)
-        self.b_del_slide = QPushButton()
-        self.b_del_slide.clicked.connect(self._remove_selected_slide)
-        s_btns.addWidget(self.b_add_more_slides)
-        s_btns.addWidget(self.b_del_slide)
-        cs_lay.addLayout(s_btns)
-        lay.addWidget(c_sl)
-
-        # Card 4: Xuất MP4
-        c_exp, ce_lay, self.sec_export_title = self._make_card()
-        form_e = QFormLayout()
-        self.lbl_quality_row = QLabel()
-        self.cmb_quality = QComboBox()
-        form_e.addRow(self.lbl_quality_row, self.cmb_quality)
-        ce_lay.addLayout(form_e)
-
-        exp_btns = QHBoxLayout()
-        self.btn_export = QPushButton()
-        self.btn_export.setObjectName("success")
-        self.btn_export.clicked.connect(self.export_video)
-        self.btn_cancel_export = QPushButton()
-        self.btn_cancel_export.setObjectName("danger")
-        self.btn_cancel_export.setEnabled(False)
-        self.btn_cancel_export.clicked.connect(self._cancel_export)
-        exp_btns.addWidget(self.btn_export, stretch=1)
-        exp_btns.addWidget(self.btn_cancel_export)
-        ce_lay.addLayout(exp_btns)
-
-        self.progress = QProgressBar()
-        self.progress.setValue(0)
-        ce_lay.addWidget(self.progress)
-
-        self.lbl_export_status = QLabel()
-        self.lbl_export_status.setObjectName("MutedLabel")
-        ce_lay.addWidget(self.lbl_export_status)
-        lay.addWidget(c_exp)
+        cv_lay.addWidget(self.chk_duck)
+        cv_lay.addWidget(self.chk_audio)
+        lay.addWidget(c_voc)
 
         lay.addStretch()
         return self._wrap_scroll(page)
 
     # ==========================================================
-    # ĐA NGÔN NGỮ (VI / EN)
+    # THEME (DARK / LIGHT) & ĐA NGÔN NGỮ
     # ==========================================================
+    def _apply_theme(self, theme: str):
+        self.theme = theme
+        self.setStyleSheet(get_qss(theme))
+        self.stage.set_theme(theme)
+        self.timeline.set_theme(theme)
+        self.btn_theme.setText("☀️" if theme == "dark" else "🌙")
+        self.btn_theme.setToolTip(tr("tip_theme"))
+
+    def _toggle_theme(self):
+        self._apply_theme("light" if self.theme == "dark" else "dark")
+
     def _toggle_language(self):
         set_lang("en" if get_lang() == "vi" else "vi")
         self._retranslate_ui()
+
+    def _toggle_fullscreen_preview(self):
+        self._is_fullscreen_preview = not self._is_fullscreen_preview
+        self.inspector.setVisible(not self._is_fullscreen_preview)
+        self.timeline.setVisible(not self._is_fullscreen_preview)
+        if self._is_fullscreen_preview:
+            self.showMaximized()
 
     def _refill_combo(self, cmb: QComboBox, items: List[Tuple[str, object]], default_idx: int = 0):
         cur = cmb.currentData()
@@ -770,11 +989,13 @@ class WhiteboardStudioWindow(QMainWindow):
 
     def _retranslate_ui(self):
         self._update_window_title()
-        self.btn_lang.setText("🇻🇳 VI" if get_lang() == "vi" else "🇺🇸 EN")
-
+        self.btn_lang.setText("VI" if get_lang() == "vi" else "EN")
         self.lbl_brand.setText(tr("brand"))
+        self.lbl_kryonx.setText(tr("powered_by"))
         self.btn_open_proj.setText(tr("btn_open_proj"))
         self.btn_save_proj.setText(tr("btn_save_proj"))
+        self.btn_undo.setToolTip(tr("btn_undo"))
+        self.btn_redo.setToolTip(tr("btn_redo"))
         self.btn_open_i.setText(tr("btn_add_images"))
         self.btn_open_v.setText(tr("btn_add_video"))
         self.btn_scan_scenes.setText(tr("btn_scan_scenes"))
@@ -782,7 +1003,11 @@ class WhiteboardStudioWindow(QMainWindow):
         self.btn_auto_keys.setText(tr("btn_auto_keys"))
         self.btn_auto_keys.setToolTip(tr("tip_auto_keys"))
         self.btn_top_export.setText(tr("btn_export_top"))
+        self.btn_theme.setToolTip(tr("tip_theme"))
 
+        self.b_zfit.setText(tr("zoom_fit"))
+        self.b_grid.setText(tr("btn_grid"))
+        self.b_fullscreen.setText(tr("btn_fullscreen"))
         self.stage.retranslate_ui()
         self.btn_prev.setToolTip(tr("tip_prev"))
         self.btn_next.setToolTip(tr("tip_next"))
@@ -790,18 +1015,31 @@ class WhiteboardStudioWindow(QMainWindow):
         self.btn_play.setText(tr("btn_pause") if self.is_playing else tr("btn_play"))
         self.chk_live_fx.setText(tr("chk_live_fx"))
         self.btn_add_key.setText(tr("btn_add_key"))
-        self.lbl_legend.setText(tr("timeline_legend"))
 
-        self.tabs.setTabText(0, tr("tab_effects"))
-        self.tabs.setTabText(1, tr("tab_text"))
-        self.tabs.setTabText(2, tr("tab_hands"))
+        self.btn_tl_undo.setText(tr("btn_undo"))
+        self.btn_tl_redo.setText(tr("btn_redo"))
+        self.btn_split.setText(tr("btn_split"))
+        self.btn_split.setToolTip(tr("tip_split"))
+        self.lbl_tl_zoom.setText(tr("tl_zoom"))
+
+        self.tabs.setTabText(0, tr("tab_canvas"))
+        self.tabs.setTabText(1, tr("tab_effects"))
+        self.tabs.setTabText(2, tr("tab_text"))
         self.tabs.setTabText(3, tr("tab_export"))
 
-        # Tab 1
+        # Tab 1 Canvas
+        self.sec_canvas_title.setText(tr("sec_canvas"))
+        self.lbl_paper_row.setText(tr("lbl_paper"))
+        self._refill_combo(self.cmb_paper, [(tr(f"paper_{pid}"), pid) for pid in PAPER_STYLES])
+        self.lbl_res_row.setText(tr("lbl_res"))
+        self._refill_combo(self.cmb_res, [(tr(f"res_{rid}"), rid) for rid in CANVAS_RESOLUTIONS])
+        self.sec_slides_title.setText(tr("sec_slides"))
+        self.b_add_more_slides.setText(tr("btn_add_images"))
+        self.b_del_slide.setText(tr("btn_del_slide"))
+
+        # Tab 2 Vẽ & Tay
         self.sec_kf_title.setText(tr("sec_keyframes"))
         self.b_add_kf.setText(tr("btn_add_kf"))
-        self.b_slide_up.setText(tr("btn_up"))
-        self.b_slide_dn.setText(tr("btn_down"))
         self.b_del_kf.setText(tr("btn_del_kf"))
         self.sec_mode_title.setText(tr("sec_draw_mode"))
         for m in DRAW_MODES:
@@ -817,7 +1055,16 @@ class WhiteboardStudioWindow(QMainWindow):
         self.chk_tilt.setText(tr("chk_tilt"))
         self.btn_apply_all.setText(tr("btn_apply_all"))
 
-        # Tab 2
+        self.sec_hand_gal_title.setText(tr("sec_hand_gallery"))
+        self.chk_hand_apply_all.setText(tr("chk_hand_all"))
+        self.btn_upload_hand.setText(tr("btn_upload_hand"))
+        self.sec_hand_cal_title.setText(tr("sec_hand_cal"))
+        self.lbl_sc_title.setText(tr("lbl_hand_scale"))
+        self.lbl_tip_hint.setText(tr("hint_tip_picker"))
+        self.lbl_tip_coords.setText(f"{tr('lbl_tip_coords')} ({self.active_tip_x}, {self.active_tip_y})")
+        self.btn_auto_tip.setText(tr("btn_auto_tip"))
+
+        # Tab 3 Text
         self.sec_txt_list_title.setText(tr("sec_text_list"))
         self.b_add_txt.setText(tr("btn_add_text"))
         self.b_del_txt.setText(tr("btn_del_text"))
@@ -828,8 +1075,6 @@ class WhiteboardStudioWindow(QMainWindow):
         self._refill_combo(self.cmb_font, [(tr(f"font_{f}"), f) for f in TEXT_FONTS])
         self.lbl_size_row.setText(tr("lbl_size"))
         self.lbl_color_row.setText(tr("lbl_color"))
-        for cid, btn in self.color_btns.items():
-            btn.setToolTip(tr(f"col_{cid}"))
         self.lbl_pos_row.setText(tr("lbl_pos"))
         self.b_pos_top.setText(tr("pos_top"))
         self.b_pos_mid.setText(tr("pos_mid"))
@@ -844,26 +1089,14 @@ class WhiteboardStudioWindow(QMainWindow):
         self.lbl_tend_row.setText(tr("lbl_text_end"))
         self.spn_txt_end.setSuffix(tr("suffix_sec"))
 
-        # Tab 3
-        self.sec_hand_gal_title.setText(tr("sec_hand_gallery"))
-        self.chk_hand_apply_all.setText(tr("chk_hand_all"))
-        self.btn_upload_hand.setText(tr("btn_upload_hand"))
-        self.sec_hand_cal_title.setText(tr("sec_hand_cal"))
-        self.lbl_sc_title.setText(tr("lbl_hand_scale"))
-        self.lbl_tip_hint.setText(tr("hint_tip_picker"))
-        self.tip_picker.setToolTip(tr("hint_tip_picker"))
-        self.lbl_tip_coords.setText(f"{tr('lbl_tip_coords')} ({self.active_tip_x}, {self.active_tip_y})")
-        self.btn_auto_tip.setText(tr("btn_auto_tip"))
-
-        # Tab 4
-        self.sec_audio_title.setText(tr("sec_audio"))
-        self.lbl_music_row.setText(tr("lbl_music"))
+        # Tab 4 Audio
+        self.sec_music_title.setText(tr("lbl_music"))
         self.btn_pick_music.setText(tr("btn_choose_music"))
         self.btn_clear_music.setText(tr("btn_clear"))
         self.lbl_mvol_row.setText(tr("lbl_volume"))
         self.chk_music_loop.setText(tr("chk_loop_music"))
         self.chk_music_fade.setText(tr("chk_fade_music"))
-        self.lbl_voice_row.setText(tr("lbl_voice"))
+        self.sec_voice_title.setText(tr("lbl_voice"))
         self.btn_pick_voice.setText(tr("btn_choose_voice"))
         self.btn_clear_voice.setText(tr("btn_clear"))
         self.lbl_vvol_row.setText(tr("lbl_volume"))
@@ -871,20 +1104,6 @@ class WhiteboardStudioWindow(QMainWindow):
         self.spn_voice_start.setSuffix(tr("suffix_sec"))
         self.chk_duck.setText(tr("chk_duck"))
         self.chk_audio.setText(tr("chk_orig_audio"))
-        self.sec_canvas_title.setText(tr("sec_canvas"))
-        self.lbl_paper_row.setText(tr("lbl_paper"))
-        self._refill_combo(self.cmb_paper, [(tr(f"paper_{pid}"), pid) for pid in PAPER_STYLES])
-        self.lbl_res_row.setText(tr("lbl_res"))
-        self._refill_combo(self.cmb_res, [(tr(f"res_{rid}"), rid) for rid in CANVAS_RESOLUTIONS])
-        self.sec_slides_title.setText(tr("sec_slides"))
-        self.b_add_more_slides.setText(tr("btn_add_images"))
-        self.b_del_slide.setText(tr("btn_del_slide"))
-        self.sec_export_title.setText(tr("sec_export"))
-        self.lbl_quality_row.setText(tr("lbl_quality"))
-        self._refill_combo(self.cmb_quality, [(tr("q_high"), 17), (tr("q_balanced"), 20), (tr("q_light"), 24)], 1)
-        self.btn_export.setText(tr("btn_start_export"))
-        self.btn_cancel_export.setText(tr("btn_cancel"))
-        self.lbl_export_status.setText(tr("export_ready"))
 
         self._refresh_audio_labels()
         self._refresh_slide_list()
@@ -893,7 +1112,7 @@ class WhiteboardStudioWindow(QMainWindow):
         self._update_project_badge()
 
     # ==========================================================
-    # NGUỒN MEDIA & MẪU THỬ NGAY
+    # MEDIA & MẪU THỬ
     # ==========================================================
     def load_sample_project(self):
         sample = os.path.join(self.assets_dir, "samples", "sample_idea.png")
@@ -903,6 +1122,7 @@ class WhiteboardStudioWindow(QMainWindow):
         self.keyframes.clear()
         self.texts.clear()
         self.scenes.clear()
+        self.history.clear()
         self.project_path = None
         self.add_image_files([sample])
         self.texts.append(TextItem(
@@ -927,9 +1147,7 @@ class WhiteboardStudioWindow(QMainWindow):
             self.add_image_files(imgs)
 
     def load_video_dialog(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, tr("btn_pick_video"), "", "Video (*.mp4 *.mov *.avi *.mkv *.webm)"
-        )
+        path, _ = QFileDialog.getOpenFileName(self, tr("btn_pick_video"), "", "Video (*.mp4 *.mov *.avi *.mkv *.webm)")
         if path:
             self.load_video_file(path)
 
@@ -939,7 +1157,7 @@ class WhiteboardStudioWindow(QMainWindow):
         if not self.media.load_video(path):
             QMessageBox.warning(self, tr("dlg_err"), tr("msg_open_fail"))
             return
-
+        self.history.clear()
         self.current_frame_idx = 0
         self.scenes.clear()
         self.keyframes.clear()
@@ -950,19 +1168,20 @@ class WhiteboardStudioWindow(QMainWindow):
         self._refresh_kf_list()
         self._refresh_timeline()
         self._update_project_badge(os.path.basename(path))
+        self._update_undo_buttons()
         self.seek_to(0)
         self._mark_dirty()
 
     def add_images_dialog(self):
-        paths, _ = QFileDialog.getOpenFileNames(
-            self, tr("btn_pick_images"), "", "Images (*.png *.jpg *.jpeg *.webp *.bmp)"
-        )
+        paths, _ = QFileDialog.getOpenFileNames(self, tr("btn_pick_images"), "", "Images (*.png *.jpg *.jpeg *.webp *.bmp)")
         if paths:
             self.add_image_files(paths)
 
     def add_image_files(self, paths: List[str]):
         if self.is_playing:
             self.toggle_play()
+        if self.media.source_type != "none":
+            self._push_undo()
 
         dur_each = self.spn_dur.value()
         was_images = (self.media.source_type == "images")
@@ -998,33 +1217,12 @@ class WhiteboardStudioWindow(QMainWindow):
         self._refresh_timeline()
         self._update_project_badge()
         self._mark_dirty()
-
         first_new = added_items[0][0]
         self.seek_to(first_new + int(round(dur_each * self.media.fps * 0.38)))
 
     def _move_selected_slide(self, delta: int):
-        if self.media.source_type != "images":
-            return
         row = self.list_kf.currentRow()
-        target = row + delta
-        if not (0 <= row < len(self.media.image_clips) and 0 <= target < len(self.media.image_clips)):
-            return
-
-        starts = self.media.move_clip(row, target)
-        if row < len(self.keyframes) and target < len(self.keyframes):
-            kf = self.keyframes.pop(row)
-            self.keyframes.insert(target, kf)
-        for i, sf in enumerate(starts):
-            if i < len(self.keyframes):
-                self.keyframes[i].frame_idx = sf
-        self.scenes = list(starts)
-        self.plan_cache.clear()
-        self._preview_session.clear()
-        self._refresh_slide_list()
-        self._refresh_kf_list()
-        self.list_kf.setCurrentRow(target)
-        self._refresh_timeline()
-        self._mark_dirty()
+        self._on_tl_clip_reordered(row, row + delta)
 
     def _remove_selected_slide(self):
         if self.media.source_type != "images":
@@ -1032,6 +1230,7 @@ class WhiteboardStudioWindow(QMainWindow):
         row = self.list_slides.currentRow()
         if not (0 <= row < len(self.media.image_clips)):
             return
+        self._push_undo()
         self.media.image_clips.pop(row)
         self.media._rebuild_clip_ranges()
         if 0 <= row < len(self.keyframes):
@@ -1055,9 +1254,8 @@ class WhiteboardStudioWindow(QMainWindow):
             self.stage.show_empty()
 
     def _on_paper_or_res_changed(self):
-        paper_id = self.cmb_paper.currentData()
-        res_id = self.cmb_res.currentData()
-        self.media.set_paper_and_resolution(paper_id, res_id)
+        self._push_undo()
+        self.media.set_paper_and_resolution(self.cmb_paper.currentData(), self.cmb_res.currentData())
         self.plan_cache.clear()
         self._preview_session.clear()
         self._text_renderer.clear()
@@ -1071,6 +1269,7 @@ class WhiteboardStudioWindow(QMainWindow):
             self.list_slides.addItem(tr("slide_item", i=i + 1, name=os.path.basename(clip.path), sec=clip.duration_sec))
 
     def _update_project_badge(self, video_name: Optional[str] = None):
+        self.lbl_canvas_dim.setText(f"{self.media.width} × {self.media.height}")
         if self.media.source_type == "none":
             self.lbl_status_pill.setText(tr("no_media"))
             return
@@ -1083,7 +1282,7 @@ class WhiteboardStudioWindow(QMainWindow):
         self.lbl_status_pill.setText(txt)
 
     # ==========================================================
-    # PHÁT & RENDER KHUNG HÌNH
+    # PHÁT & RENDER
     # ==========================================================
     def toggle_play(self):
         if self.media.source_type == "none":
@@ -1155,8 +1354,180 @@ class WhiteboardStudioWindow(QMainWindow):
                 text_hand, self._preview_session, plan_getter=self._get_or_build_plan,
             )
 
-        self.stage.show_frame(frame)
+        t_sec = self.current_frame_idx / max(1.0, self.media.fps)
+        self.stage.show_frame(frame, texts=self.texts, t_sec=t_sec)
         self.lbl_time.setText(f"{self._fmt_time(self.current_frame_idx)} / {self._fmt_time(self.media.total_frames)}")
+
+    # ==========================================================
+    # TƯƠNG TÁC TIMELINE ĐA TRACK (KÉO THẢ CAPCUT, TRIM, TÁCH)
+    # ==========================================================
+    def _on_tl_clip_selected(self, idx: int):
+        if 0 <= idx < self.list_slides.count():
+            self.list_slides.setCurrentRow(idx)
+        if 0 <= idx < len(self.keyframes):
+            self.list_kf.setCurrentRow(idx)
+
+    def _on_tl_clip_reordered(self, old_idx: int, new_idx: int):
+        if self.media.source_type != "images":
+            return
+        n = len(self.media.image_clips)
+        if not (0 <= old_idx < n and 0 <= new_idx < n and old_idx != new_idx):
+            return
+        self._push_undo()
+        starts = self.media.move_clip(old_idx, new_idx)
+        if old_idx < len(self.keyframes) and new_idx < len(self.keyframes):
+            kf = self.keyframes.pop(old_idx)
+            self.keyframes.insert(new_idx, kf)
+        for i, sf in enumerate(starts):
+            if i < len(self.keyframes):
+                self.keyframes[i].frame_idx = sf
+        self.scenes = list(starts)
+        self.plan_cache.clear()
+        self._preview_session.clear()
+        self._refresh_slide_list()
+        self._refresh_kf_list()
+        self.list_kf.setCurrentRow(new_idx)
+        self._refresh_timeline()
+        self.refresh_frame()
+        self._mark_dirty()
+
+    def _on_tl_clip_trimmed(self, idx: int, new_dur: float):
+        if self.media.source_type != "images" or not (0 <= idx < len(self.media.image_clips)):
+            return
+        starts = self.media.update_clip_duration(idx, new_dur)
+        if idx < len(self.keyframes):
+            self.keyframes[idx].duration_sec = new_dur
+        for i, sf in enumerate(starts):
+            if i < len(self.keyframes):
+                self.keyframes[i].frame_idx = sf
+        self.scenes = list(starts)
+        self._preview_session.clear()
+        self._refresh_slide_list()
+        self._refresh_kf_list()
+        self._refresh_timeline()
+        self._update_project_badge()
+        self.refresh_frame()
+
+    def _on_tl_kf_selected(self, idx: int):
+        if 0 <= idx < len(self.keyframes):
+            self.list_kf.setCurrentRow(idx)
+            self.tabs.setCurrentIndex(1)
+
+    def _on_tl_kf_moved(self, idx: int, new_frame: int):
+        if 0 <= idx < len(self.keyframes):
+            self.keyframes[idx].frame_idx = max(0, min(self.media.total_frames - 1, new_frame))
+            self._preview_session.clear()
+            self._refresh_kf_list()
+            self._refresh_timeline()
+            self.refresh_frame()
+
+    def _on_tl_kf_trimmed(self, idx: int, new_dur: float):
+        if 0 <= idx < len(self.keyframes):
+            self.keyframes[idx].duration_sec = new_dur
+            self._preview_session.clear()
+            self._refresh_kf_list()
+            self._refresh_timeline()
+            self.refresh_frame()
+
+    def _on_tl_text_selected(self, idx: int):
+        if 0 <= idx < len(self.texts):
+            self.list_texts.setCurrentRow(idx)
+            self.tabs.setCurrentIndex(2)
+
+    def _on_tl_text_moved(self, idx: int, new_start: float):
+        if 0 <= idx < len(self.texts):
+            it = self.texts[idx]
+            if it.end_sec >= 0:
+                span = max(0.5, it.end_sec - it.start_sec)
+                it.end_sec = new_start + span
+            it.start_sec = new_start
+            self._text_renderer.clear()
+            self._refresh_text_list()
+            self._on_list_select_text(idx)
+            self._refresh_timeline()
+            self.refresh_frame()
+
+    def _on_tl_text_trimmed(self, idx: int, start_s: float, end_s: float):
+        if 0 <= idx < len(self.texts):
+            it = self.texts[idx]
+            it.start_sec = start_s
+            it.end_sec = end_s
+            self._text_renderer.clear()
+            self._refresh_text_list()
+            self._on_list_select_text(idx)
+            self._refresh_timeline()
+            self.refresh_frame()
+
+    def _on_tl_voice_moved(self, new_start: float):
+        self.audio.voice_start_sec = new_start
+        self.spn_voice_start.blockSignals(True)
+        self.spn_voice_start.setValue(new_start)
+        self.spn_voice_start.blockSignals(False)
+        self._refresh_timeline()
+
+    def _on_tl_drag_finished(self):
+        self._push_undo()
+        self._mark_dirty()
+
+    def split_at_playhead(self):
+        """Tách Keyframe vẽ tay hoặc Chữ viết tay tại vị trí đầu đọc."""
+        if self.media.source_type == "none":
+            return
+        t_sec = self.current_frame_idx / max(1.0, self.media.fps)
+        # Ưu tiên tách Chữ đang chọn nếu đầu đọc nằm giữa chữ
+        ti = self.list_texts.currentRow()
+        if 0 <= ti < len(self.texts):
+            it = self.texts[ti]
+            end_s = (self.media.total_frames / self.media.fps) if it.end_sec < 0 else it.end_sec
+            if it.start_sec + 0.3 < t_sec < end_s - 0.3:
+                self._push_undo()
+                clone = copy.deepcopy(it)
+                clone.id = TextItem().id
+                clone.start_sec = round(t_sec, 1)
+                clone.end_sec = it.end_sec
+                it.end_sec = round(t_sec, 1)
+                self.texts.insert(ti + 1, clone)
+                self._text_renderer.clear()
+                self._refresh_text_list()
+                self._refresh_timeline()
+                self.refresh_frame()
+                self._mark_dirty()
+                return
+
+        # Tách Keyframe V2 tại đầu đọc
+        for i, kf in enumerate(self.keyframes):
+            s_f = kf.frame_idx
+            e_f = s_f + int(round(kf.duration_sec * self.media.fps))
+            if s_f + 10 < self.current_frame_idx < e_f - 10:
+                self._push_undo()
+                left_dur = (self.current_frame_idx - s_f) / self.media.fps
+                right_dur = (e_f - self.current_frame_idx) / self.media.fps
+                kf.duration_sec = round(max(1.0, left_dur), 1)
+                right_kf = copy.deepcopy(kf)
+                right_kf.frame_idx = self.current_frame_idx
+                right_kf.duration_sec = round(max(1.0, right_dur), 1)
+                self.keyframes.insert(i + 1, right_kf)
+                self._preview_session.clear()
+                self._refresh_kf_list()
+                self._refresh_timeline()
+                self.refresh_frame()
+                self._mark_dirty()
+                return
+
+    def _on_canvas_text_dragged(self, idx: int, nx: float, ny: float):
+        if 0 <= idx < len(self.texts):
+            self.texts[idx].x = nx
+            self.texts[idx].y = ny
+            self._block_text_signals(True)
+            self.list_texts.setCurrentRow(idx)
+            self.sld_txt_x.setValue(int(round(nx * 100)))
+            self.sld_txt_y.setValue(int(round(ny * 100)))
+            self._block_text_signals(False)
+            self.refresh_frame()
+
+    def _on_canvas_text_drag_finished(self, idx: int, nx: float, ny: float):
+        self._push_undo()
+        self._mark_dirty()
 
     # ==========================================================
     # KEYFRAME & CẢNH
@@ -1167,7 +1538,6 @@ class WhiteboardStudioWindow(QMainWindow):
             return
         self.btn_scan_scenes.setEnabled(False)
         self.analyzer = SceneAnalyzerThread(self.media)
-        self.analyzer.progress.connect(self.progress.setValue)
         self.analyzer.finished_scenes.connect(self._on_scenes_done)
         self.analyzer.start()
 
@@ -1184,7 +1554,7 @@ class WhiteboardStudioWindow(QMainWindow):
             else:
                 QMessageBox.information(self, tr("dlg_info"), tr("msg_need_scan"))
                 return
-
+        self._push_undo()
         cur_mode = self._get_checked_mode()
         cur_easing = str(self.cmb_easing.currentData() or "ease")
         self.keyframes = [
@@ -1208,6 +1578,7 @@ class WhiteboardStudioWindow(QMainWindow):
     def add_keyframe_at_current(self):
         if self.media.source_type == "none":
             return
+        self._push_undo()
         new_kf = Keyframe(
             frame_idx=self.current_frame_idx, duration_sec=self.spn_dur.value(),
             mode=self._get_checked_mode(), detail=self.sld_detail.value(),
@@ -1228,6 +1599,7 @@ class WhiteboardStudioWindow(QMainWindow):
     def delete_selected_kf(self):
         row = self.list_kf.currentRow()
         if 0 <= row < len(self.keyframes):
+            self._push_undo()
             self.keyframes.pop(row)
             self._preview_session.clear()
             self._refresh_kf_list()
@@ -1247,30 +1619,16 @@ class WhiteboardStudioWindow(QMainWindow):
         self.list_kf.blockSignals(False)
 
     def _refresh_timeline(self):
+        clips_meta = [(os.path.basename(c.path), c.duration_sec) for c in self.media.image_clips]
         self.timeline.set_data(
-            self.media.total_frames, self.media.fps, self.keyframes, self.scenes,
-            selected_idx=self.list_kf.currentRow(),
-            can_drag_keyframes=(self.media.source_type == "video"),
-            texts=self.texts, selected_text_idx=self.list_texts.currentRow(),
+            self.media.total_frames, self.media.fps, self.media.source_type,
+            clips_meta, self.keyframes, self.texts, self.scenes, self.audio,
+            selected_kf_idx=self.list_kf.currentRow(),
+            selected_text_idx=self.list_texts.currentRow(),
         )
 
-    def _on_timeline_select_kf(self, idx: int):
-        if 0 <= idx < len(self.keyframes):
-            self.list_kf.setCurrentRow(idx)
-            self.tabs.setCurrentIndex(0)
-
-    def _on_timeline_move_kf(self, idx: int, new_frame: int):
-        if not (0 <= idx < len(self.keyframes)) or self.media.source_type != "video":
-            return
-        self.keyframes[idx].frame_idx = max(0, min(self.media.total_frames - 1, new_frame))
-        self._preview_session.clear()
-        self._refresh_kf_list()
-        self._refresh_timeline()
-        self.seek_to(self.keyframes[idx].frame_idx)
-        self._mark_dirty()
-
     def _on_list_select_kf(self, row: int):
-        self.timeline.set_selected_idx(row)
+        self.timeline.set_selected_kf_idx(row)
         if not (0 <= row < len(self.keyframes)):
             return
         kf = self.keyframes[row]
@@ -1329,6 +1687,7 @@ class WhiteboardStudioWindow(QMainWindow):
         row = self.list_kf.currentRow()
         if not (0 <= row < len(self.keyframes)):
             return
+        self._push_undo()
         kf = self.keyframes[row]
         new_dur = self.spn_dur.value()
         kf.mode = self._get_checked_mode()
@@ -1356,6 +1715,7 @@ class WhiteboardStudioWindow(QMainWindow):
     def _apply_effect_to_all_kfs(self):
         if not self.keyframes:
             return
+        self._push_undo()
         mode = self._get_checked_mode()
         dur = self.spn_dur.value()
         detail = self.sld_detail.value()
@@ -1388,10 +1748,10 @@ class WhiteboardStudioWindow(QMainWindow):
     # CHỮ VIẾT TAY
     # ==========================================================
     def add_text_item(self):
+        self._push_undo()
         cur_sec = self.current_frame_idx / max(1.0, self.media.fps)
         item = TextItem(
-            text=tr("sample_text"),
-            x=0.5, y=0.15, font="pangolin", size=64,
+            text=tr("sample_text"), x=0.5, y=0.15, font="pangolin", size=64,
             color=self._active_text_color, start_sec=round(cur_sec, 1),
             write_sec=2.0, end_sec=-1.0,
         )
@@ -1405,6 +1765,7 @@ class WhiteboardStudioWindow(QMainWindow):
     def delete_selected_text(self):
         row = self.list_texts.currentRow()
         if 0 <= row < len(self.texts):
+            self._push_undo()
             self.texts.pop(row)
             self._text_renderer.clear()
             self._refresh_text_list()
@@ -1422,11 +1783,6 @@ class WhiteboardStudioWindow(QMainWindow):
         if 0 <= cur < len(self.texts):
             self.list_texts.setCurrentRow(cur)
         self.list_texts.blockSignals(False)
-
-    def _on_timeline_select_text(self, idx: int):
-        if 0 <= idx < len(self.texts):
-            self.list_texts.setCurrentRow(idx)
-            self.tabs.setCurrentIndex(1)
 
     def _on_list_select_text(self, row: int):
         self.timeline.set_selected_text_idx(row)
@@ -1577,30 +1933,38 @@ class WhiteboardStudioWindow(QMainWindow):
         self._on_select_hand_preset(custom_id)
 
     # ==========================================================
-    # NHẠC NỀN & GIỌNG ĐỌC
+    # NHẠC NỀN, GIỌNG ĐỌC & WAVEFORM
     # ==========================================================
     def _pick_music(self):
         path, _ = QFileDialog.getOpenFileName(self, tr("btn_choose_music"), "", "Audio (*.mp3 *.wav *.m4a *.aac *.ogg)")
         if path:
+            self._push_undo()
             self.audio.music_path = path
             self._refresh_audio_labels()
+            self._refresh_timeline()
             self._mark_dirty()
 
     def _clear_music(self):
+        self._push_undo()
         self.audio.music_path = ""
         self._refresh_audio_labels()
+        self._refresh_timeline()
         self._mark_dirty()
 
     def _pick_voice(self):
         path, _ = QFileDialog.getOpenFileName(self, tr("btn_choose_voice"), "", "Audio (*.mp3 *.wav *.m4a *.aac *.ogg)")
         if path:
+            self._push_undo()
             self.audio.voice_path = path
             self._refresh_audio_labels()
+            self._refresh_timeline()
             self._mark_dirty()
 
     def _clear_voice(self):
+        self._push_undo()
         self.audio.voice_path = ""
         self._refresh_audio_labels()
+        self._refresh_timeline()
         self._mark_dirty()
 
     def _on_audio_changed(self):
@@ -1613,22 +1977,31 @@ class WhiteboardStudioWindow(QMainWindow):
         self.audio.voice_start_sec = self.spn_voice_start.value()
         self.audio.duck_music = self.chk_duck.isChecked()
         self.audio.keep_original = self.chk_audio.isChecked()
+        self._refresh_timeline()
         self._mark_dirty()
 
     def _refresh_audio_labels(self):
+        m_peaks = v_peaks = None
+        m_dur, v_dur = 10.0, 3.0
         if self.audio.has_music():
             dur = probe_duration(self.audio.music_path)
-            s = f" ({dur:.1f}s)" if dur else ""
-            self.lbl_music_file.setText(f"🎵 {os.path.basename(self.audio.music_path)}{s}")
+            if dur:
+                m_dur = dur
+            m_peaks = extract_waveform_peaks(self.audio.music_path, 220)
+            self.lbl_music_file.setText(f"🎵 {os.path.basename(self.audio.music_path)} ({m_dur:.1f}s)")
         else:
             self.lbl_music_file.setText(tr("no_file"))
 
         if self.audio.has_voice():
             dur = probe_duration(self.audio.voice_path)
-            s = f" ({dur:.1f}s)" if dur else ""
-            self.lbl_voice_file.setText(f"🎙 {os.path.basename(self.audio.voice_path)}{s}")
+            if dur:
+                v_dur = dur
+            v_peaks = extract_waveform_peaks(self.audio.voice_path, 180)
+            self.lbl_voice_file.setText(f"🎙 {os.path.basename(self.audio.voice_path)} ({v_dur:.1f}s)")
         else:
             self.lbl_voice_file.setText(tr("no_file"))
+
+        self.timeline.set_waveforms(m_peaks, m_dur, v_peaks, v_dur)
 
     # ==========================================================
     # LƯU & MỞ DỰ ÁN (.wbproj)
@@ -1670,9 +2043,7 @@ class WhiteboardStudioWindow(QMainWindow):
             return False
 
     def open_project_dialog(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, tr("btn_open_proj"), "", f"Whiteboard Project (*{PROJECT_EXT})"
-        )
+        path, _ = QFileDialog.getOpenFileName(self, tr("btn_open_proj"), "", f"Whiteboard Project (*{PROJECT_EXT})")
         if path:
             self.load_project_file(path)
 
@@ -1685,6 +2056,7 @@ class WhiteboardStudioWindow(QMainWindow):
             QMessageBox.critical(self, tr("dlg_err"), f"{tr('msg_open_fail')}\n{e}")
             return
 
+        self.history.clear()
         self.media.reset()
         self.plan_cache.clear()
         self._preview_session.clear()
@@ -1719,7 +2091,6 @@ class WhiteboardStudioWindow(QMainWindow):
             self.active_hand_scale = float(h_info.get("scale", self.active_hand_scale))
             self.hand_gallery.set_selected_id(self.active_hand_id)
 
-        # Đồng bộ giao diện
         pi = self.cmb_paper.findData(self.media.paper_style)
         if pi >= 0:
             self.cmb_paper.setCurrentIndex(pi)
@@ -1747,6 +2118,7 @@ class WhiteboardStudioWindow(QMainWindow):
         self._sync_hand_inspector()
         self._refresh_timeline()
         self._update_project_badge()
+        self._update_undo_buttons()
         self._mark_dirty(False)
         self.seek_to(0)
 
@@ -1768,48 +2140,43 @@ class WhiteboardStudioWindow(QMainWindow):
         e.accept()
 
     # ==========================================================
-    # XUẤT VIDEO MP4
+    # XUẤT VIDEO MP4 (QUA MODAL DIALOG GỌN SẠCH)
     # ==========================================================
-    def export_video(self):
+    def open_export_dialog(self):
         if self.media.source_type == "none":
             QMessageBox.information(self, tr("dlg_info"), tr("msg_need_media"))
-            return
-        out_path, _ = QFileDialog.getSaveFileName(self, tr("btn_export_top"), "whiteboard_output.mp4", "MP4 Video (*.mp4)")
-        if not out_path:
             return
         if self.is_playing:
             self.toggle_play()
 
-        self.tabs.setCurrentIndex(3)
-        self.btn_export.setEnabled(False)
-        self.btn_top_export.setEnabled(False)
-        self.btn_cancel_export.setEnabled(True)
-        self.progress.setValue(0)
+        dlg = ExportDialog(self, "whiteboard_output.mp4", is_video=(self.media.source_type == "video"))
+        self._export_dlg = dlg
+        dlg.btn_start.clicked.connect(self._start_export_from_dialog)
+        dlg.btn_cancel.clicked.connect(self._cancel_export)
+        dlg.exec()
+        self._export_dlg = None
 
-        crf = int(self.cmb_quality.currentData() or 20)
+    def _start_export_from_dialog(self):
+        dlg = self._export_dlg
+        if dlg is None:
+            return
+        dlg.set_running(True)
+        dlg.progress.setValue(0)
+        crf = int(dlg.cmb_quality.currentData() or 20)
         default_hand = self.hand_map.get(self.active_hand_id)
         text_hand = (default_hand, self.active_tip_x, self.active_tip_y, self.active_hand_scale)
+        keep_orig = dlg.chk_orig_audio.isChecked() and self.chk_audio.isChecked()
 
         self.exporter = ExportThread(
-            self.media, out_path, self.keyframes, self.hand_map, default_hand,
-            keep_audio=self.chk_audio.isChecked(), quality_crf=crf,
+            self.media, dlg.output_path, self.keyframes, self.hand_map, default_hand,
+            keep_audio=keep_orig, quality_crf=crf,
             texts=self.texts, audio=self.audio, text_hand=text_hand,
         )
-        self.exporter.progress.connect(self.progress.setValue)
-        self.exporter.status_text.connect(self.lbl_export_status.setText)
-        self.exporter.done.connect(self._on_export_done)
+        self.exporter.progress.connect(dlg.progress.setValue)
+        self.exporter.status_text.connect(dlg.lbl_status.setText)
+        self.exporter.done.connect(dlg.on_finished)
         self.exporter.start()
 
     def _cancel_export(self):
         if self.exporter is not None:
             self.exporter.cancel()
-
-    def _on_export_done(self, ok: bool, msg: str):
-        self.btn_export.setEnabled(True)
-        self.btn_top_export.setEnabled(True)
-        self.btn_cancel_export.setEnabled(False)
-        self.lbl_export_status.setText(tr("export_done_short") if ok else tr("export_cancelled"))
-        if ok:
-            QMessageBox.information(self, tr("dlg_done"), tr("msg_export_ok", path=msg))
-        else:
-            QMessageBox.warning(self, tr("dlg_info"), msg)
