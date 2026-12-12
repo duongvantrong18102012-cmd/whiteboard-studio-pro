@@ -214,7 +214,7 @@ QListWidget::item:hover:!selected {
     background-color: #1F2536;
 }
 
-QComboBox, QSpinBox, QDoubleSpinBox {
+QComboBox, QSpinBox, QDoubleSpinBox, QTextEdit {
     background-color: #141822;
     border: 1px solid #2E354A;
     border-radius: 6px;
@@ -222,8 +222,20 @@ QComboBox, QSpinBox, QDoubleSpinBox {
     color: #F1F5F9;
     min-height: 24px;
 }
-QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover {
-    border-color: #475569;
+QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover, QTextEdit:hover {
+    border-color: #475375;
+}
+QPushButton#langBtn {
+    background-color: #1E2433;
+    border: 1px solid #334155;
+    border-radius: 14px;
+    padding: 4px 10px;
+    font-size: 12px;
+    color: #CBD5E1;
+}
+QPushButton#langBtn:hover {
+    background-color: #293246;
+    color: #FFFFFF;
 }
 
 QSlider::groove:horizontal {

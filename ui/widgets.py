@@ -3,7 +3,7 @@ from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
-from PyQt6.QtCore import Qt, pyqtSignal, QPointF, QRectF, QSize
+from PyQt6.QtCore import Qt, pyqtSignal, QPointF, QRectF
 from PyQt6.QtGui import (
     QColor, QDragEnterEvent, QDropEvent, QFont, QImage,
     QPainter, QPen, QPixmap, QPolygonF
@@ -13,12 +13,17 @@ from PyQt6.QtWidgets import (
     QSizePolicy, QVBoxLayout, QWidget
 )
 
-from core.engine import Keyframe
+from core.engine import (
+    Keyframe, MODE_BRUSH, MODE_LINE_COLOR, MODE_LINE_ONLY, MODE_SKETCH, normalize_mode
+)
 from core.hand_tools import HandPreset, build_checkerboard
+from core.i18n import tr
+from core.text_writer import TextItem
 
 
 VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+PROJECT_EXTS = {".wbproj"}
 
 
 def np_bgr_to_pixmap(bgr: np.ndarray) -> QPixmap:
@@ -45,10 +50,12 @@ def composite_on_checker(bgra: np.ndarray, size: Tuple[int, int]) -> QPixmap:
 
 
 class PreviewStageWidget(QFrame):
-    """Khung xem trước chính hỗ trợ kéo-thả Video/Ảnh và hiển thị màn hình chào gọn đẹp."""
+    """Khung xem trước chính hỗ trợ kéo-thả Video/Ảnh/.wbproj và màn hình chào 3 bước."""
     files_dropped = pyqtSignal(list)
+    request_try_sample = pyqtSignal()
     request_load_video = pyqtSignal()
     request_load_images = pyqtSignal()
+    request_open_project = pyqtSignal()
 
     def __init__(self):
         super().__init__()
@@ -59,7 +66,7 @@ class PreviewStageWidget(QFrame):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(8, 8, 8, 8)
 
-        # Trạng thái trống (onboarding)
+        # Trạng thái trống (onboarding 3 bước cho người mới)
         self.empty_box = QWidget()
         e_lay = QVBoxLayout(self.empty_box)
         e_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -67,42 +74,53 @@ class PreviewStageWidget(QFrame):
 
         lbl_icon = QLabel("✍️")
         lbl_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl_icon.setStyleSheet("font-size: 44px; background: transparent;")
+        lbl_icon.setStyleSheet("font-size: 46px; background: transparent;")
 
-        lbl_title = QLabel("Tạo Video Vẽ Tay Whiteboard Mượt & Chân Thực")
-        lbl_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl_title.setStyleSheet("font-size: 17px; font-weight: 700; color: #F1F5F9; background: transparent;")
+        self.lbl_title = QLabel()
+        self.lbl_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_title.setStyleSheet("font-size: 18px; font-weight: 700; color: #F1F5F9; background: transparent;")
 
-        lbl_sub = QLabel(
-            "Kéo thả Video hoặc Ảnh vào đây để bắt đầu.\n"
-            "Mỗi ảnh sẽ tự động được phân tích nét vẽ & gắn Keyframe chuẩn."
-        )
-        lbl_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl_sub.setStyleSheet("color: #94A3B8; font-size: 13px; background: transparent;")
+        self.lbl_sub = QLabel()
+        self.lbl_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_sub.setStyleSheet("color: #94A3B8; font-size: 13px; background: transparent;")
+
+        self.btn_sample = QPushButton()
+        self.btn_sample.setObjectName("success")
+        self.btn_sample.setMinimumWidth(240)
+        self.btn_sample.clicked.connect(self.request_try_sample.emit)
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(10)
         btn_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        b_vid = QPushButton("🎬 Nhập Video")
-        b_vid.setObjectName("primary")
-        b_vid.setMinimumWidth(140)
-        b_vid.clicked.connect(self.request_load_video.emit)
+        self.b_img = QPushButton()
+        self.b_img.setObjectName("primary")
+        self.b_img.setMinimumWidth(145)
+        self.b_img.clicked.connect(self.request_load_images.emit)
 
-        b_img = QPushButton("🖼 Ghép Ảnh Thành Video")
-        b_img.setObjectName("accent")
-        b_img.setMinimumWidth(180)
-        b_img.clicked.connect(self.request_load_images.emit)
+        self.b_vid = QPushButton()
+        self.b_vid.setMinimumWidth(145)
+        self.b_vid.clicked.connect(self.request_load_video.emit)
 
-        btn_row.addWidget(b_vid)
-        btn_row.addWidget(b_img)
+        self.b_proj = QPushButton()
+        self.b_proj.setMinimumWidth(160)
+        self.b_proj.clicked.connect(self.request_open_project.emit)
+
+        btn_row.addWidget(self.b_img)
+        btn_row.addWidget(self.b_vid)
+        btn_row.addWidget(self.b_proj)
+
+        self.lbl_drop = QLabel()
+        self.lbl_drop.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_drop.setStyleSheet("color: #64748B; font-size: 12px; background: transparent;")
 
         e_lay.addWidget(lbl_icon)
-        e_lay.addWidget(lbl_title)
-        e_lay.addWidget(lbl_sub)
+        e_lay.addWidget(self.lbl_title)
+        e_lay.addWidget(self.lbl_sub)
+        e_lay.addWidget(self.btn_sample, alignment=Qt.AlignmentFlag.AlignCenter)
         e_lay.addLayout(btn_row)
+        e_lay.addWidget(self.lbl_drop)
 
-        # Khung ảnh xem trước
         self.lbl_frame = QLabel()
         self.lbl_frame.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_frame.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -112,6 +130,16 @@ class PreviewStageWidget(QFrame):
         lay.addWidget(self.empty_box)
         lay.addWidget(self.lbl_frame)
         self._last_pixmap: Optional[QPixmap] = None
+        self.retranslate_ui()
+
+    def retranslate_ui(self):
+        self.lbl_title.setText(tr("welcome_title"))
+        self.lbl_sub.setText(tr("welcome_sub"))
+        self.btn_sample.setText(tr("btn_try_sample"))
+        self.b_img.setText(tr("btn_pick_images"))
+        self.b_vid.setText(tr("btn_pick_video"))
+        self.b_proj.setText(tr("btn_pick_project"))
+        self.lbl_drop.setText(tr("drop_hint"))
 
     def show_frame(self, bgr: np.ndarray):
         self.empty_box.hide()
@@ -147,41 +175,43 @@ class PreviewStageWidget(QFrame):
         paths = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
         valid = [
             p for p in paths
-            if os.path.splitext(p)[1].lower() in (VIDEO_EXTS | IMAGE_EXTS)
+            if os.path.splitext(p)[1].lower() in (VIDEO_EXTS | IMAGE_EXTS | PROJECT_EXTS)
         ]
         if valid:
             self.files_dropped.emit(valid)
 
 
 class TimelineWidget(QWidget):
-    """Timeline trực quan có thước thời gian, chọn & kéo Keyframe, và tua playhead mượt."""
+    """Timeline trực quan hiển thị Keyframe vẽ tay + lớp Chữ viết tay + playhead."""
     seek_requested = pyqtSignal(int)
     keyframe_selected = pyqtSignal(int)
-    keyframe_moved = pyqtSignal(int, int)  # (kf_index, new_frame_idx)
+    keyframe_moved = pyqtSignal(int, int)
+    text_selected = pyqtSignal(int)
 
     MODE_COLORS = {
-        "Vẽ Nét + Tô Màu": QColor("#F59E0B"),
-        "Chỉ Vẽ Nét": QColor("#10B981"),
-        "Phác Thảo Thực Tế": QColor("#A855F7"),
-        "Live Sketch": QColor("#A855F7"),
-        "Cọ Tô Nhanh": QColor("#06B6D4"),
+        MODE_LINE_COLOR: QColor("#F59E0B"),
+        MODE_LINE_ONLY: QColor("#10B981"),
+        MODE_SKETCH: QColor("#A855F7"),
+        MODE_BRUSH: QColor("#06B6D4"),
     }
 
     def __init__(self):
         super().__init__()
-        self.setMinimumHeight(92)
-        self.setMaximumHeight(104)
+        self.setMinimumHeight(98)
+        self.setMaximumHeight(110)
         self.setMouseTracking(True)
 
         self.total_frames = 100
         self.fps = 30.0
         self.current_frame = 0
         self.keyframes: List[Keyframe] = []
+        self.texts: List[TextItem] = []
         self.scenes: List[int] = []
         self.selected_kf_idx: int = -1
+        self.selected_text_idx: int = -1
         self.can_drag_keyframes: bool = False
 
-        self._drag_mode: Optional[str] = None  # "scrub" | "move_kf"
+        self._drag_mode: Optional[str] = None
         self._drag_kf_idx: int = -1
         self._margin_x = 16
 
@@ -192,7 +222,9 @@ class TimelineWidget(QWidget):
         keyframes: List[Keyframe],
         scenes: List[int],
         selected_idx: int = -1,
-        can_drag_keyframes: bool = False
+        can_drag_keyframes: bool = False,
+        texts: Optional[List[TextItem]] = None,
+        selected_text_idx: int = -1,
     ):
         self.total_frames = max(1, total_frames)
         self.fps = max(1.0, fps)
@@ -200,10 +232,17 @@ class TimelineWidget(QWidget):
         self.scenes = scenes
         self.selected_kf_idx = selected_idx
         self.can_drag_keyframes = can_drag_keyframes
+        if texts is not None:
+            self.texts = texts
+        self.selected_text_idx = selected_text_idx
         self.update()
 
     def set_selected_idx(self, idx: int):
         self.selected_kf_idx = idx
+        self.update()
+
+    def set_selected_text_idx(self, idx: int):
+        self.selected_text_idx = idx
         self.update()
 
     def set_current_frame(self, frame_idx: int):
@@ -220,13 +259,25 @@ class TimelineWidget(QWidget):
         return self._margin_x + (f_idx / max(1, self.total_frames - 1)) * usable
 
     def _hit_test_keyframe(self, x: float, y: float) -> int:
-        if y < 24:
+        if not (24 <= y <= 76):
             return -1
         for i, kf in enumerate(self.keyframes):
             x1 = self._frame_to_x(kf.frame_idx)
             dur_f = int(round(kf.duration_sec * self.fps))
             x2 = max(x1 + 12, self._frame_to_x(min(self.total_frames - 1, kf.frame_idx + dur_f)))
-            if (x1 - 6) <= x <= x2 and 24 <= y <= self.height() - 8:
+            if (x1 - 6) <= x <= x2:
+                return i
+        return -1
+
+    def _hit_test_text(self, x: float, y: float) -> int:
+        if y < 78:
+            return -1
+        for i, t in enumerate(self.texts):
+            f1 = int(round(t.start_sec * self.fps))
+            f2 = self.total_frames - 1 if t.end_sec < 0 else int(round(t.end_sec * self.fps))
+            x1 = self._frame_to_x(f1)
+            x2 = max(x1 + 10, self._frame_to_x(min(self.total_frames - 1, f2)))
+            if x1 <= x <= x2:
                 return i
         return -1
 
@@ -234,8 +285,17 @@ class TimelineWidget(QWidget):
         if e.button() != Qt.MouseButton.LeftButton:
             return
         x, y = e.position().x(), e.position().y()
+        t_hit = self._hit_test_text(x, y)
+        if t_hit >= 0:
+            self.selected_text_idx = t_hit
+            self.text_selected.emit(t_hit)
+            self._drag_mode = "scrub"
+            self.seek_requested.emit(self._x_to_frame(x))
+            self.update()
+            return
+
         hit = self._hit_test_keyframe(x, y)
-        if hit >= 0 and y >= 32:
+        if hit >= 0 and y >= 30:
             self.selected_kf_idx = hit
             self.keyframe_selected.emit(hit)
             if self.can_drag_keyframes and abs(x - self._frame_to_x(self.keyframes[hit].frame_idx)) <= 12:
@@ -254,19 +314,21 @@ class TimelineWidget(QWidget):
         if self._drag_mode == "scrub":
             self.seek_requested.emit(self._x_to_frame(x))
         elif self._drag_mode == "move_kf" and 0 <= self._drag_kf_idx < len(self.keyframes):
-            nf = self._x_to_frame(x)
-            self.keyframe_moved.emit(self._drag_kf_idx, nf)
+            self.keyframe_moved.emit(self._drag_kf_idx, self._x_to_frame(x))
         else:
+            t_hit = self._hit_test_text(x, y)
+            if t_hit >= 0:
+                it = self.texts[t_hit]
+                self.setToolTip(f"T#{t_hit + 1}: \"{it.text[:28]}\" ({it.start_sec:.1f}s)")
+                return
             hit = self._hit_test_keyframe(x, y)
             if hit >= 0:
                 kf = self.keyframes[hit]
                 sec = kf.frame_idx / self.fps
-                self.setToolTip(
-                    f"Key #{hit + 1} · {int(sec // 60):02d}:{sec % 60:04.1f}\n"
-                    f"Chế độ: {kf.mode} ({kf.duration_sec:.1f}s)"
-                )
+                mode_label = tr(f"mode_{normalize_mode(kf.mode)}").strip()
+                self.setToolTip(f"#{hit + 1} · {int(sec // 60):02d}:{sec % 60:04.1f} · {mode_label} ({kf.duration_sec:.1f}s)")
             else:
-                self.setToolTip("Nhấp hoặc kéo để tua khung hình")
+                self.setToolTip(tr("timeline_tooltip_default"))
 
     def mouseReleaseEvent(self, e):
         self._drag_mode = None
@@ -281,7 +343,7 @@ class TimelineWidget(QWidget):
         p.setPen(QPen(QColor("#232838"), 1))
         p.drawLine(0, 0, w, 0)
 
-        # Thước thời gian ở phần trên (y: 0..24)
+        # Thước thời gian
         p.fillRect(0, 0, w, 24, QColor("#171B26"))
         total_sec = self.total_frames / self.fps
         if total_sec > 0:
@@ -297,23 +359,20 @@ class TimelineWidget(QWidget):
                 p.setPen(QPen(QColor("#394258"), 1))
                 p.drawLine(QPointF(tx, 16), QPointF(tx, 24))
                 p.setPen(QColor("#7C879E"))
-                label = f"{int(t // 60):02d}:{int(t % 60):02d}"
-                p.drawText(QRectF(tx - 18, 2, 40, 14), Qt.AlignmentFlag.AlignCenter, label)
+                p.drawText(QRectF(tx - 18, 2, 40, 14), Qt.AlignmentFlag.AlignCenter, f"{int(t // 60):02d}:{int(t % 60):02d}")
                 t += step_sec
 
-        # Đường track nền
-        track_y, track_h = 34, h - 46
+        # Track chính (Keyframe)
+        track_y, track_h = 30, 44
         p.setBrush(QColor("#1B202E"))
         p.setPen(QPen(QColor("#2A3144"), 1))
         p.drawRoundedRect(QRectF(self._margin_x, track_y, w - 2 * self._margin_x, track_h), 6, 6)
 
-        # Vạch cảnh
         p.setPen(QPen(QColor("#38BDF8"), 1.3, Qt.PenStyle.DashLine))
         for s in self.scenes:
             sx = self._frame_to_x(s)
-            p.drawLine(QPointF(sx, track_y - 4), QPointF(sx, track_y + track_h + 4))
+            p.drawLine(QPointF(sx, track_y - 3), QPointF(sx, track_y + track_h + 3))
 
-        # Khối Keyframe
         p.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
         for i, kf in enumerate(self.keyframes):
             x1 = self._frame_to_x(kf.frame_idx)
@@ -321,26 +380,20 @@ class TimelineWidget(QWidget):
             x2 = self._frame_to_x(min(self.total_frames - 1, kf.frame_idx + dur_f))
             bw = max(14.0, x2 - x1)
 
-            base_col = self.MODE_COLORS.get(kf.mode, QColor("#F59E0B"))
+            m_id = normalize_mode(kf.mode)
+            base_col = self.MODE_COLORS.get(m_id, QColor("#F59E0B"))
             fill_col = QColor(base_col)
-            fill_col.setAlpha(190 if i == self.selected_kf_idx else 135)
+            fill_col.setAlpha(195 if i == self.selected_kf_idx else 135)
 
             p.setBrush(fill_col)
-            if i == self.selected_kf_idx:
-                p.setPen(QPen(QColor("#FFFFFF"), 2.0))
-            else:
-                p.setPen(QPen(base_col.lighter(120), 1.0))
+            p.setPen(QPen(QColor("#FFFFFF"), 2.0) if i == self.selected_kf_idx else QPen(base_col.lighter(120), 1.0))
             p.drawRoundedRect(QRectF(x1, track_y + 3, bw, track_h - 6), 5, 5)
 
-            if bw > 28:
-                p.setPen(QColor("#0B0D12") if kf.mode != "Phác Thảo Thực Tế" else QColor("#FFFFFF"))
-                p.drawText(
-                    QRectF(x1 + 6, track_y + 3, bw - 10, track_h - 6),
-                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                    f"#{i + 1}"
-                )
+            if bw > 26:
+                p.setPen(QColor("#0B0D12") if m_id != MODE_SKETCH else QColor("#FFFFFF"))
+                p.drawText(QRectF(x1 + 6, track_y + 3, bw - 10, track_h - 6),
+                           Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, f"#{i + 1}")
 
-            # Diamond đầu keyframe
             diamond = QPolygonF([
                 QPointF(x1, track_y - 4), QPointF(x1 + 6, track_y + 2),
                 QPointF(x1, track_y + 8), QPointF(x1 - 6, track_y + 2)
@@ -349,10 +402,33 @@ class TimelineWidget(QWidget):
             p.setPen(QPen(QColor("#0F1117"), 1.2))
             p.drawPolygon(diamond)
 
+        # Track phụ: Chữ viết tay
+        text_y, text_h = 79, 16
+        p.setBrush(QColor("#161A26"))
+        p.setPen(QPen(QColor("#242A3B"), 1))
+        p.drawRoundedRect(QRectF(self._margin_x, text_y, w - 2 * self._margin_x, text_h), 4, 4)
+
+        p.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+        for i, t in enumerate(self.texts):
+            f1 = int(round(t.start_sec * self.fps))
+            f2 = self.total_frames - 1 if t.end_sec < 0 else int(round(t.end_sec * self.fps))
+            x1 = self._frame_to_x(min(self.total_frames - 1, max(0, f1)))
+            x2 = self._frame_to_x(min(self.total_frames - 1, max(f1, f2)))
+            bw = max(12.0, x2 - x1)
+            col = QColor("#8B5CF6")
+            col.setAlpha(205 if i == self.selected_text_idx else 140)
+            p.setBrush(col)
+            p.setPen(QPen(QColor("#FFFFFF"), 1.5) if i == self.selected_text_idx else Qt.PenStyle.NoPen)
+            p.drawRoundedRect(QRectF(x1, text_y + 2, bw, text_h - 4), 3, 3)
+            if bw > 34:
+                p.setPen(QColor("#F8FAFC"))
+                p.drawText(QRectF(x1 + 4, text_y + 2, bw - 8, text_h - 4),
+                           Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, f"T{i + 1}: {t.text}")
+
         # Playhead
         px = self._frame_to_x(self.current_frame)
         p.setPen(QPen(QColor("#F43F5E"), 2.2))
-        p.drawLine(QPointF(px, 12), QPointF(px, h - 4))
+        p.drawLine(QPointF(px, 12), QPointF(px, h - 3))
         head = QPolygonF([
             QPointF(px - 6, 12), QPointF(px + 6, 12),
             QPointF(px + 6, 20), QPointF(px, 26), QPointF(px - 6, 20)
@@ -380,8 +456,8 @@ class HandCardWidget(QFrame):
 
         lbl_img = QLabel()
         lbl_img.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl_img.setFixedHeight(86)
-        lbl_img.setPixmap(composite_on_checker(bgra, (132, 82)))
+        lbl_img.setFixedHeight(84)
+        lbl_img.setPixmap(composite_on_checker(bgra, (132, 80)))
         lbl_img.setStyleSheet("border-radius: 5px; background: transparent;")
 
         lbl_name = QLabel(preset.name)
@@ -449,11 +525,11 @@ class HandTipPickerWidget(QLabel):
 
     def __init__(self):
         super().__init__()
-        self.setFixedSize(296, 175)
+        self.setFixedSize(296, 170)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setCursor(Qt.CursorShape.CrossCursor)
         self.setStyleSheet("border: 1px solid #2D3548; border-radius: 6px; background: #141822;")
-        self.setToolTip("Nhấp hoặc kéo chuột để đặt đúng vị trí đầu bút trên ảnh bàn tay")
+        self.setToolTip(tr("hint_tip_picker"))
 
         self._bgra: Optional[np.ndarray] = None
         self._tip_x = 20

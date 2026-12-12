@@ -7,25 +7,44 @@ import numpy as np
 from core.media import PaperGenerator, PAPER_STYLES
 
 
-DRAW_MODES = [
-    "Vẽ Nét + Tô Màu",
-    "Chỉ Vẽ Nét",
-    "Phác Thảo Thực Tế",
-    "Cọ Tô Nhanh",
-]
+# Mã định danh nội bộ của chế độ vẽ (tên hiển thị lấy từ core/i18n.py)
+MODE_LINE_COLOR = "line_color"
+MODE_LINE_ONLY = "line_only"
+MODE_SKETCH = "sketch"
+MODE_BRUSH = "brush"
+DRAW_MODES = [MODE_LINE_COLOR, MODE_LINE_ONLY, MODE_SKETCH, MODE_BRUSH]
+
+_LEGACY_MODES = {
+    "Vẽ Nét + Tô Màu": MODE_LINE_COLOR,
+    "Chỉ Vẽ Nét": MODE_LINE_ONLY,
+    "Phác Thảo Thực Tế": MODE_SKETCH,
+    "Live Sketch": MODE_SKETCH,
+    "Cọ Tô Nhanh": MODE_BRUSH,
+}
+
+
+def normalize_mode(mode: str) -> str:
+    """Chuyển tên chế độ cũ (tiếng Việt) sang mã định danh mới."""
+    if mode in DRAW_MODES:
+        return mode
+    return _LEGACY_MODES.get(mode, MODE_LINE_COLOR)
+
+
+def normalize_easing(easing: str) -> str:
+    return "linear" if easing in ("linear", "Đều (Linear)") else "ease"
 
 
 @dataclass
 class Keyframe:
     frame_idx: int
     duration_sec: float = 4.5
-    mode: str = "Vẽ Nét + Tô Màu"
+    mode: str = MODE_LINE_COLOR
     detail: int = 60
     hand_scale: float = 0.65
     tip_x: int = 20
     tip_y: int = 20
     hand_id: str = "marker_vector"
-    easing: str = "Tự nhiên (Ease)"  # "Tự nhiên (Ease)" | "Đều (Linear)"
+    easing: str = "ease"  # "ease" | "linear"
     enable_shadow: bool = True
     enable_tilt: bool = True
 
@@ -766,13 +785,14 @@ class WhiteboardEngine:
         h, w = orig.shape[:2]
         mode = kf.mode
 
-        if mode in ("Phác Thảo Thực Tế", "Live Sketch"):
+        mode = normalize_mode(mode)
+        if mode == MODE_SKETCH:
             return cls.render_live_sketch_plan(plan, progress, hand_bgra, kf)
-        if mode == "Cọ Tô Nhanh":
+        if mode == MODE_BRUSH:
             return cls.render_brush_reveal(plan, progress, hand_bgra, kf)
 
-        with_color = (mode == "Vẽ Nét + Tô Màu")
-        use_hatch = (mode == "Chỉ Vẽ Nét")
+        with_color = (mode == MODE_LINE_COLOR)
+        use_hatch = (mode == MODE_LINE_ONLY)
 
         # Tiến trình chuẩn hóa với giai đoạn vào tay (0..0.04) và rút tay + nghỉ ngắm (0.90..1.0)
         enter_end = 0.04
@@ -781,7 +801,7 @@ class WhiteboardEngine:
 
         # Áp dụng easing cho tiến trình vẽ chính
         raw_draw_t = np.clip((progress - enter_end) / max(1e-5, exit_start - enter_end), 0.0, 1.0)
-        if kf.easing == "Tự nhiên (Ease)":
+        if normalize_easing(kf.easing) == "ease":
             draw_t = _ease_in_out_sine(float(raw_draw_t))
         else:
             draw_t = float(raw_draw_t)

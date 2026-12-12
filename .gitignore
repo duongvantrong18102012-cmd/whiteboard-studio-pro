@@ -10,5 +10,7 @@ env/
 .pytest_cache/
 .vscode/
 .idea/
+build/
+dist/
 Thumbs.db
 .DS_Store

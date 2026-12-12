@@ -196,6 +196,25 @@ class MediaProvider:
         self.total_frames = max(1, cursor) if self.image_clips else 0
         return len(added) > 0, added
 
+    def reset(self):
+        self.close()
+        self.source_type = "none"
+        self.video_path = None
+        self.fps = 30.0
+        _, self.width, self.height = CANVAS_RESOLUTIONS.get(self.resolution_key, ("HD", 1280, 720))
+        self.total_frames = 0
+        self.image_clips.clear()
+        self._clip_ranges.clear()
+
+    def move_clip(self, old_idx: int, new_idx: int) -> List[int]:
+        """Đổi thứ tự ảnh và tính lại khung thời gian."""
+        n = len(self.image_clips)
+        if 0 <= old_idx < n and 0 <= new_idx < n and old_idx != new_idx:
+            clip = self.image_clips.pop(old_idx)
+            self.image_clips.insert(new_idx, clip)
+            self._rebuild_clip_ranges()
+        return self.get_clip_starts()
+
     def update_clip_duration(self, clip_index: int, new_duration_sec: float) -> List[int]:
         """Cập nhật thời lượng slide ảnh và trả về danh sách start_frame mới của tất cả slide."""
         if 0 <= clip_index < len(self.image_clips):
